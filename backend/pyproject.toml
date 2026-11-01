@@ -1,0 +1,98 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "agentshield-backend"
+version = "0.1.0"
+description = "AgentShield — Autonomous AI Agent Permission Firewall (Backend)"
+requires-python = ">=3.12"
+dependencies = [
+    # --- Web framework ---
+    "fastapi==0.115.5",
+    "uvicorn[standard]==0.32.1",
+
+    # --- Validation & settings ---
+    "pydantic==2.10.1",
+    "pydantic-settings==2.6.1",
+    "email-validator==2.2.0",
+
+    # --- Database (async) ---
+    "sqlalchemy==2.0.36",
+    "asyncpg==0.30.0",        # Async PostgreSQL driver
+    "alembic==1.14.0",
+    "psycopg2-binary==2.9.10", # Sync driver for Alembic only
+
+    # --- Redis ---
+    "redis==5.2.0",
+
+    # --- Security ---
+    "argon2-cffi==23.1.0",     # Password + API key hashing
+    "python-multipart==0.0.17", # Form parsing for login
+
+    # --- Utilities ---
+    "python-jose[cryptography]==3.3.0",
+    "httpx==0.27.2",           # Async HTTP (for tests + future webhooks)
+    "structlog==24.4.0",       # Structured logging
+    "jsonschema==4.23.0",      # Tool argument schema validation
+]
+
+[project.optional-dependencies]
+dev = [
+    # --- Testing ---
+    "pytest==8.3.3",
+    "pytest-asyncio==0.24.0",
+    "pytest-cov==6.0.0",
+    "httpx==0.27.2",           # ASGI test client
+    "asgi-lifespan==2.1.0",    # Manage lifespan in tests
+    "anyio==4.7.0",
+
+    # --- Linting & formatting ---
+    "ruff==0.8.0",
+    "mypy==1.13.0",
+    "types-redis==4.6.0.20241004",
+    "sqlalchemy[mypy]==2.0.36",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+testpaths = ["tests"]
+addopts = "--tb=short -q"
+
+[tool.coverage.run]
+source = ["app"]
+omit = ["tests/*", "migrations/*"]
+
+[tool.coverage.report]
+fail_under = 80
+exclude_lines = [
+    "pragma: no cover",
+    "raise NotImplementedError",
+    "if TYPE_CHECKING:",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "N", "UP", "S", "B", "A", "C4", "PIE", "T20", "RET", "SIM"]
+ignore = [
+    "S101",   # Allow assert in tests
+    "S104",   # Allow 0.0.0.0 binding
+    "B008",   # FastAPI dependencies and query constraints are declared in parameter defaults.
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*" = ["S", "T20"]   # Relax security rules in tests
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+plugins = ["pydantic.mypy", "sqlalchemy.ext.mypy.plugin"]
+ignore_missing_imports = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["app"]
+

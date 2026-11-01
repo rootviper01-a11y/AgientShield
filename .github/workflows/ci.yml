@@ -1,0 +1,170 @@
+name: AgentShield CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+jobs:
+  # ---------------------------------------------------------------
+  # Backend: lint, type check, unit tests
+  # ---------------------------------------------------------------
+  backend-lint:
+    name: Backend — Lint & Type Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Ruff lint
+        run: uv run ruff check app/ tests/
+
+      - name: Ruff format check
+        run: uv run ruff format --check app/ tests/
+
+      - name: MyPy type check
+        run: uv run mypy app/
+
+  backend-unit-tests:
+    name: Backend — Unit Tests
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Run unit tests
+        env:
+          DATABASE_URL: "postgresql+asyncpg://skip:skip@localhost/skip"
+          DATABASE_URL_SYNC: "postgresql://skip:skip@localhost/skip"
+          REDIS_URL: "redis://localhost:6379/0"
+          SECRET_KEY: "test-secret-key-that-is-long-enough-for-validation-purposes"
+          ENVIRONMENT: "development"
+        run: uv run pytest tests/unit -v --tb=short --cov=app --cov-report=xml
+
+  backend-integration-tests:
+    name: Backend — Integration & Security Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: agentshield
+          POSTGRES_PASSWORD: changeme
+          POSTGRES_DB: agentshield_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd pg_isready
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 5
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Install dependencies
+        run: uv sync --extra dev
+
+      - name: Run migrations on test DB
+        env:
+          DATABASE_URL_SYNC: "postgresql://agentshield:changeme@localhost:5432/agentshield_test"
+        run: uv run alembic upgrade head
+
+      - name: Run integration + security tests
+        env:
+          TEST_DATABASE_URL: "postgresql+asyncpg://agentshield:changeme@localhost:5432/agentshield_test"
+          DATABASE_URL: "postgresql+asyncpg://agentshield:changeme@localhost:5432/agentshield_test"
+          DATABASE_URL_SYNC: "postgresql://agentshield:changeme@localhost:5432/agentshield_test"
+          REDIS_URL: "redis://localhost:6379/1"
+          SECRET_KEY: "test-secret-key-that-is-long-enough-for-validation-purposes"
+          ENVIRONMENT: "development"
+        run: |
+          uv run pytest tests/integration tests/security \
+            -v --tb=short \
+            --cov=app \
+            --cov-report=xml \
+            --cov-fail-under=70
+
+  # ---------------------------------------------------------------
+  # Frontend: lint and type check
+  # ---------------------------------------------------------------
+  frontend-lint:
+    name: Frontend — Lint & Type Check
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - uses: pnpm/action-setup@v3
+        with:
+          version: 9.15.5
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: TypeScript type check
+        run: pnpm tsc --noEmit
+
+      - name: Prettier format check
+        run: pnpm format:check
+
+      - name: ESLint
+        run: pnpm lint
+
+      - name: Build check
+        run: pnpm build
+        env:
+          NEXT_PUBLIC_API_URL: "http://localhost:8000"
+
+      - name: Frontend tests
+        run: pnpm test
+

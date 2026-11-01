@@ -1,0 +1,246 @@
+"""
+AgentShield Backend — FastAPI Application Factory
+
+Responsibilities:
+- Instantiate the FastAPI app
+- Register startup/shutdown lifespan events (DB pool, Redis)
+- Mount all routers under their correct prefixes
+- Register global exception handlers
+- Configure structured logging
+- Serve /health without authentication
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+import structlog
+from fastapi import FastAPI, Request
+from fastapi.exceptions import RequestValidationError
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from sqlalchemy.exc import IntegrityError
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.middleware.base import RequestResponseEndpoint
+from starlette.responses import Response
+
+from app.config import get_settings
+from app.core.errors import AgentShieldError
+from app.core.middleware import RequestBodyLimitMiddleware
+from app.core.redis_client import close_redis, get_redis, init_redis
+from app.db.session import check_db, close_db, init_db
+
+settings = get_settings()
+
+# ---------------------------------------------------------------
+# Structured logging setup
+# ---------------------------------------------------------------
+structlog.configure(
+    processors=[
+        structlog.processors.TimeStamper(fmt="iso", utc=True),
+        structlog.processors.add_log_level,
+        structlog.processors.StackInfoRenderer(),
+        structlog.processors.format_exc_info,
+        structlog.processors.JSONRenderer(),
+    ],
+    wrapper_class=structlog.make_filtering_bound_logger(
+        getattr(logging, settings.log_level.upper(), logging.INFO)
+    ),
+    logger_factory=structlog.PrintLoggerFactory(),
+    cache_logger_on_first_use=True,
+)
+log = structlog.get_logger(__name__)
+
+
+# ---------------------------------------------------------------
+# Lifespan: DB pool + Redis connection setup/teardown
+# ---------------------------------------------------------------
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    log.info("agentshield.startup", environment=settings.environment.value)
+    await init_db()
+    await init_redis()
+    log.info("agentshield.ready")
+    yield
+    log.info("agentshield.shutdown")
+    await close_db()
+    await close_redis()
+
+
+# ---------------------------------------------------------------
+# App factory
+# ---------------------------------------------------------------
+def create_app() -> FastAPI:
+    app = FastAPI(
+        title="AgentShield",
+        description="Autonomous AI Agent Permission Firewall",
+        version="0.1.0",
+        # Disable auto-generated docs in production to reduce attack surface
+        docs_url="/docs" if settings.is_development else None,
+        redoc_url="/redoc" if settings.is_development else None,
+        openapi_url="/openapi.json" if settings.is_development else None,
+        lifespan=lifespan,
+    )
+
+    # -----------------------------------------------------------
+    # CORS (only allow configured origins)
+    # -----------------------------------------------------------
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=settings.allowed_origins,
+        allow_credentials=True,  # Needed for session cookies
+        allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Content-Type", "X-Request-ID", "X-CSRF-Token"],
+        expose_headers=["X-Request-ID"],
+    )
+    app.add_middleware(
+        RequestBodyLimitMiddleware,
+        max_body_bytes=settings.max_request_body_bytes,
+    )
+
+    # -----------------------------------------------------------
+    # Routers
+    # -----------------------------------------------------------
+    from app.api.router import router as api_router
+    from app.auth.router import router as auth_router
+    from app.gateway.router import router as gateway_router
+
+    app.include_router(auth_router, prefix="/auth", tags=["Authentication"])
+    app.include_router(api_router, prefix="/api/v1", tags=["Admin API"])
+    app.include_router(gateway_router, prefix="/gateway/v1", tags=["Security Gateway"])
+
+    # -----------------------------------------------------------
+    # Health endpoint (no auth required)
+    # -----------------------------------------------------------
+    @app.get("/health", tags=["Health"], include_in_schema=True)
+    async def health() -> dict[str, str]:
+        return {"status": "ok", "service": "agentshield"}
+
+    @app.get("/health/ready", tags=["Health"], include_in_schema=True)
+    async def readiness() -> JSONResponse:
+        try:
+            await check_db()
+            await get_redis().ping()
+        except Exception as exc:
+            log.warning("agentshield.not_ready", error_type=type(exc).__name__)
+            return JSONResponse(status_code=503, content={"status": "not_ready"})
+        return JSONResponse(status_code=200, content={"status": "ready"})
+
+    @app.middleware("http")
+    async def request_context(request: Request, call_next: RequestResponseEndpoint) -> Response:
+        incoming = request.headers.get("X-Request-ID", "")
+        request_id = (
+            incoming[:64]
+            if incoming and all(ch.isalnum() or ch in "-_" for ch in incoming[:64])
+            else str(uuid.uuid4())
+        )
+        request.state.request_id = request_id
+        response = await call_next(request)
+        response.headers["X-Request-ID"] = request_id
+        return response
+
+    # -----------------------------------------------------------
+    # Global exception handlers
+    # -----------------------------------------------------------
+    @app.exception_handler(AgentShieldError)
+    async def agentshield_error_handler(request: Request, exc: AgentShieldError) -> JSONResponse:
+        log.warning(
+            "agentshield.handled_error",
+            code=exc.code,
+            status_code=exc.status_code,
+            path=request.url.path,
+        )
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": {"code": exc.code, "message": type(exc).message},
+                "request_id": getattr(request.state, "request_id", None),
+            },
+        )
+
+    @app.exception_handler(RequestValidationError)
+    async def validation_error_handler(
+        request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        fields = [
+            ".".join(str(part) for part in error.get("loc", ()))[:128]
+            for error in exc.errors()[:20]
+        ]
+        return JSONResponse(
+            status_code=422,
+            content={
+                "error": {
+                    "code": "VALIDATION_ERROR",
+                    "message": "Request validation failed.",
+                    "fields": fields,
+                },
+                "request_id": getattr(request.state, "request_id", None),
+            },
+        )
+
+    @app.exception_handler(StarletteHTTPException)
+    async def http_error_handler(request: Request, exc: StarletteHTTPException) -> JSONResponse:
+        messages = {
+            400: "The request is invalid.",
+            401: "Authentication required.",
+            403: "Access is forbidden.",
+            404: "The requested resource was not found.",
+            405: "The method is not allowed.",
+            429: "Too many requests.",
+        }
+        return JSONResponse(
+            status_code=exc.status_code,
+            content={
+                "error": {
+                    "code": "HTTP_ERROR",
+                    "message": messages.get(exc.status_code, "The request could not be completed."),
+                },
+                "request_id": getattr(request.state, "request_id", None),
+            },
+        )
+
+    @app.exception_handler(IntegrityError)
+    async def integrity_error_handler(request: Request, exc: IntegrityError) -> JSONResponse:
+        log.warning(
+            "agentshield.constraint_conflict",
+            path=request.url.path,
+            request_id=getattr(request.state, "request_id", None),
+        )
+        return JSONResponse(
+            status_code=409,
+            content={
+                "error": {
+                    "code": "CONFLICT",
+                    "message": "A resource with this identifier already exists.",
+                },
+                "request_id": getattr(request.state, "request_id", None),
+            },
+        )
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        # Keep error details out of logs; return a generic client response.
+        log.error(
+            "agentshield.unhandled_error",
+            path=request.url.path,
+            error_type=type(exc).__name__,
+        )
+        return JSONResponse(
+            status_code=500,
+            content={
+                "error": {
+                    "code": "INTERNAL_ERROR",
+                    "message": "An internal error occurred. Please contact support.",
+                },
+                "request_id": getattr(request.state, "request_id", None),
+            },
+        )
+
+    return app
+
+
+# Module-level app instance (used by uvicorn and tests)
+app = create_app()
