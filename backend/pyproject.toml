@@ -9,7 +9,11 @@ description = "AgentShield — Autonomous AI Agent Permission Firewall (Backend)
 requires-python = ">=3.12"
 dependencies = [
     # --- Web framework ---
-    "fastapi==0.115.5",
+    # starlette is pinned explicitly (not left to FastAPI's transitive range) so a
+    # FastAPI bump cannot silently pull a release that reintroduces the advisory
+    # floor fixed here. See docs/dependency-vulnerabilities.md.
+    "fastapi==0.162.0",
+    "starlette==1.3.1",
     "uvicorn[standard]==0.32.1",
 
     # --- Validation & settings ---
@@ -28,10 +32,13 @@ dependencies = [
 
     # --- Security ---
     "argon2-cffi==23.1.0",     # Password + API key hashing
-    "python-multipart==0.0.17", # Form parsing for login
+    "python-multipart==0.0.31", # Form parsing for login
 
     # --- Utilities ---
-    "python-jose[cryptography]==3.3.0",
+    # `python-jose` was removed: nothing in app/ or tests/ imported it, the session
+    # is an opaque Redis token (never a JWT), and its transitive `ecdsa` has no
+    # fixed release for PYSEC-2026-1251. Declaring an unpatchable crypto library as
+    # a runtime dependency only widens the surface.
     "httpx==0.27.2",           # Async HTTP (for tests + future webhooks)
     "structlog==24.4.0",       # Structured logging
     "jsonschema==4.23.0",      # Tool argument schema validation
@@ -45,18 +52,19 @@ dev = [
     "pytest-cov==6.0.0",
     "httpx==0.27.2",           # ASGI test client
     "asgi-lifespan==2.1.0",    # Manage lifespan in tests
-    "anyio==4.7.0",
+    # Security floor: 4.7.0 carries PYSEC advisories fixed in 4.14.2.
+    "anyio>=4.14.2",
 
     # --- Linting & formatting ---
     "ruff==0.8.0",
     "mypy==1.13.0",
-    "types-redis==4.6.0.20241004",
+    # redis-py 5.2 ships inline typings (py.typed); `types-redis` describes the
+    # older 4.x API and makes mypy reject redis-py 5 members such as `aclose`.
     "sqlalchemy[mypy]==2.0.36",
 ]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
 addopts = "--tb=short -q"
 
@@ -75,13 +83,15 @@ exclude_lines = [
 [tool.ruff]
 target-version = "py312"
 line-length = 100
+# `.venv*` are installed third-party trees; `zip_project.py` is a one-off local
+# packaging helper outside the shipped application surface.
+extend-exclude = [".venv", ".venv_old", "zip_project.py"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "S", "B", "A", "C4", "PIE", "T20", "RET", "SIM"]
 ignore = [
     "S101",   # Allow assert in tests
     "S104",   # Allow 0.0.0.0 binding
-    "B008",   # FastAPI dependencies and query constraints are declared in parameter defaults.
 ]
 
 [tool.ruff.lint.per-file-ignores]

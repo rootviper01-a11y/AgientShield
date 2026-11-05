@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 import anyio
 import structlog
 from fastapi import Request, Response
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
@@ -23,7 +24,6 @@ from app.core.errors import (
     RateLimitError,
     SessionExpiredError,
 )
-from app.core.redis_client import RedisClient
 from app.core.security import (
     generate_session_token,
     hash_password,
@@ -58,13 +58,14 @@ def serialize_user(user: User) -> dict[str, object]:
         "id": user.id,
         "email": user.email,
         "full_name": user.full_name,
+        "is_active": user.is_active,
         "roles": sorted({assignment.role.name for assignment in user.user_roles}),
     }
 
 
 async def login(
     session: AsyncSession,
-    redis: RedisClient,
+    redis: Redis,
     request: Request,
     response: Response,
     email: str,
@@ -77,6 +78,16 @@ async def login(
     if attempts == 1:
         await redis.expire(rate_key, 60)
     if attempts > settings.rate_limit_login_per_minute:
+        if attempts == settings.rate_limit_login_per_minute + 1:
+            await append_security_event(
+                session,
+                event_type="AUTH_LOGIN_RATE_LIMITED",
+                severity="HIGH",
+                metadata_json={"reason": "login_rate_limit_exceeded"},
+                request_id=getattr(request.state, "request_id", None),
+                source_ip=ip,
+            )
+            await session.commit()
         raise RateLimitError()
 
     user = await get_user_by_email(session, email.lower())
@@ -150,7 +161,7 @@ async def login(
 
 
 async def current_user(
-    session: AsyncSession, redis: RedisClient, request: Request, response: Response
+    session: AsyncSession, redis: Redis, request: Request, response: Response
 ) -> User:
     settings = get_settings()
     token = request.cookies.get(SESSION_COOKIE)
@@ -241,7 +252,7 @@ async def current_user(
 
 
 async def logout(
-    session: AsyncSession, redis: RedisClient, request: Request, response: Response, user: User
+    session: AsyncSession, redis: Redis, request: Request, response: Response, user: User
 ) -> None:
     token = request.cookies.get(SESSION_COOKIE)
     if token:
@@ -259,7 +270,7 @@ async def logout(
     clear_session_cookie(response)
 
 
-async def issue_csrf_token(redis: RedisClient, request: Request, user: User) -> str:
+async def issue_csrf_token(redis: Redis, request: Request, user: User) -> str:
     token = request.cookies.get(SESSION_COOKIE)
     if not token:
         raise AuthenticationError()
@@ -281,7 +292,7 @@ async def issue_csrf_token(redis: RedisClient, request: Request, user: User) -> 
 
 
 async def refresh_session(
-    session: AsyncSession, redis: RedisClient, request: Request, response: Response, user: User
+    session: AsyncSession, redis: Redis, request: Request, response: Response, user: User
 ) -> str:
     old_token = request.cookies.get(SESSION_COOKIE)
     if not old_token:
@@ -326,7 +337,7 @@ async def refresh_session(
 
 async def change_password(
     session: AsyncSession,
-    redis: RedisClient,
+    redis: Redis,
     request: Request,
     response: Response,
     user: User,

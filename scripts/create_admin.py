@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
 from app.config import get_settings  # noqa: E402
 from app.core.security import hash_password  # noqa: E402
 from app.models.security_event import SecurityEvent  # noqa: E402
+from app.models.organization import Organization  # noqa: E402
 from app.models.user import Role, User, UserRole  # noqa: E402
 
 
@@ -50,7 +51,15 @@ def main() -> int:
                 role = Role(name="super_admin", description="Initial system administrator")
                 session.add(role)
                 session.flush()
-            user = User(email=email, pw_hash=hash_password(password), full_name="Administrator")
+            organization = Organization(name="AgentShield Workspace")
+            session.add(organization)
+            session.flush()
+            user = User(
+                email=email,
+                pw_hash=hash_password(password),
+                full_name="Administrator",
+                organization_id=organization.id,
+            )
             session.add(user)
             session.flush()
             session.add(UserRole(user_id=user.id, role_id=role.id))

@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable, Coroutine
+from typing import Annotated, Any
 
 from fastapi import Depends, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,16 +20,16 @@ from app.services.auth import current_user
 async def authenticated_user(
     request: Request,
     response: Response,
-    session: AsyncSession = Depends(get_session),
+    session: Annotated[AsyncSession, Depends(get_session)],
 ) -> User:
     return await current_user(session, get_redis(), request, response)
 
 
-def require_permission(resource: str, permission: str) -> Callable[..., Awaitable[User]]:
+def require_permission(resource: str, permission: str) -> Callable[..., Coroutine[Any, Any, User]]:
     async def dependency(
         request: Request,
-        user: User = Depends(authenticated_user),
-        session: AsyncSession = Depends(get_session),
+        user: Annotated[User, Depends(authenticated_user)],
+        session: Annotated[AsyncSession, Depends(get_session)],
     ) -> User:
         roles = {assignment.role.name for assignment in user.user_roles}
         if "super_admin" in roles:

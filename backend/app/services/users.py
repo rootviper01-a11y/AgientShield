@@ -6,10 +6,10 @@ import uuid
 
 import anyio
 from fastapi import Request
+from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.errors import AuthorizationError, ConflictError, NotFoundError
-from app.core.redis_client import RedisClient
 from app.core.security import hash_password
 from app.models.user import User, UserRole
 from app.repositories.roles import get_role
@@ -48,6 +48,7 @@ async def create_user(
         full_name=body.full_name,
         pw_hash=await anyio.to_thread.run_sync(hash_password, body.password.get_secret_value()),
         is_active=True,
+        organization_id=actor.organization_id,
         user_roles=[],
     )
     session.add(user)
@@ -72,7 +73,7 @@ async def list_user_page(
 
 async def update_user(
     session: AsyncSession,
-    redis: RedisClient,
+    redis: Redis,
     actor: User,
     target_id: uuid.UUID,
     body: UserUpdate,

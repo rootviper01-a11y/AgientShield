@@ -92,6 +92,11 @@ class InvalidRequestError(AgentShieldError):
     message = "The request could not be processed."
 
 
+class InvalidArgumentsError(InvalidRequestError):
+    code = "INVALID_ARGUMENTS"
+    message = "Tool arguments must be a JSON object."
+
+
 class CSRFValidationError(AgentShieldError):
     code = "CSRF_VALIDATION_FAILED"
     status_code = 403
@@ -107,10 +112,43 @@ class AgentSuspendedError(AgentShieldError):
     message = "This agent has been suspended and cannot make tool calls."
 
 
+class AgentInactiveError(AgentShieldError):
+    code = "AGENT_INACTIVE"
+    status_code = 403
+    message = "This agent is inactive and cannot make tool calls."
+
+
 class ToolNotRegisteredError(AgentShieldError):
     code = "TOOL_NOT_REGISTERED"
     status_code = 403
     message = "The requested tool is not registered or not accessible to this agent."
+
+
+class PolicyUnavailableError(AgentShieldError):
+    code = "POLICY_UNAVAILABLE"
+    status_code = 503
+    message = "Policy evaluation is unavailable; the request was denied."
+
+
+class ApprovalNotExecutableError(AgentShieldError):
+    code = "APPROVAL_NOT_EXECUTABLE"
+    status_code = 409
+    message = "This approval cannot be used to execute the tool call."
+
+
+class ApprovalBindingError(ApprovalNotExecutableError):
+    code = "APPROVAL_BINDING_MISMATCH"
+    message = "The resubmitted call does not match the approved request."
+
+
+class ApprovalExpiredError(ApprovalNotExecutableError):
+    code = "APPROVAL_EXPIRED"
+    message = "This approval has expired and cannot be used."
+
+
+class ApprovalReplayedError(ApprovalNotExecutableError):
+    code = "APPROVAL_ALREADY_EXECUTED"
+    message = "This approval has already been used."
 
 
 class PolicyDeniedError(AgentShieldError):

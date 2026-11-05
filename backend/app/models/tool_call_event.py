@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
     CheckConstraint,
@@ -95,9 +96,7 @@ class ToolCallEvent(UUIDPrimaryKeyMixin, Base):
 
     # Risk scoring
     risk_score: Mapped[float] = mapped_column(Float, nullable=False, default=0.0)
-    risk_signals_json: Mapped[dict[str, object]] = mapped_column(
-        JSONB, nullable=False, default=dict
-    )
+    risk_signals_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
 
     # Argument fingerprint — never raw args
     arguments_hash: Mapped[str] = mapped_column(String(64), nullable=False)

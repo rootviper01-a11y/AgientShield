@@ -1,193 +1,157 @@
-"""Pure policy-engine invariants: deterministic, deny-by-default, deny-wins."""
+"""Deterministic unit tests for the pure policy engine and condition language."""
 
 from __future__ import annotations
 
 import uuid
+from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 
-from app.models.enums import GatewayDecision
-from app.models.policy import Policy, PolicyEffect, PolicyType
-from app.policies.engine import DecisionResult, EvaluationContext, evaluate_policies
-
-OWNER_ROLE_ID = 7
+from app.models.policy import PolicyEffect
+from app.policies.conditions import ConditionError, evaluate_conditions, validate_conditions
+from app.policies.evaluator import PolicyEvaluator, PolicySnapshot, build_facts
 
 
-def _policy(
+def _snapshot(
     *,
     effect: PolicyEffect,
     priority: int = 100,
-    policy_type: PolicyType = PolicyType.RBAC,
-    conditions: dict[str, object] | None = None,
-    agent_id: uuid.UUID | None = None,
-    tool_id: uuid.UUID | None = None,
-    role_id: int | None = None,
-    is_active: bool = True,
-) -> Policy:
-    return Policy(
+    conditions: dict | None = None,
+    name: str = "policy",
+    version_id: uuid.UUID | None = None,
+) -> PolicySnapshot:
+    return PolicySnapshot(
         id=uuid.uuid4(),
-        name=f"unit-policy-{uuid.uuid4().hex}",
-        type=policy_type,
+        version_id=version_id or uuid.uuid4(),
+        name=name,
         effect=effect,
         priority=priority,
         conditions_json=conditions,
-        agent_id=agent_id,
-        tool_id=tool_id,
-        role_id=role_id,
-        is_active=is_active,
-        created_by_id=uuid.uuid4(),
+        is_active=True,
+        created_at=datetime(2026, 1, 1, tzinfo=UTC),
     )
 
 
-def _context(
-    *,
-    agent_id: uuid.UUID | None = None,
-    tool_id: uuid.UUID | None = None,
-    arguments: dict[str, object] | None = None,
-) -> EvaluationContext:
-    return EvaluationContext(
-        agent_id=str(agent_id or uuid.uuid4()),
-        agent_name="unit-agent",
-        agent_metadata={"environment": "test"},
-        tool_id=str(tool_id or uuid.uuid4()),
-        tool_name="unit-tool",
-        owner_id=str(uuid.uuid4()),
-        owner_roles=frozenset({OWNER_ROLE_ID}),
-        arguments=arguments if arguments is not None else {"text": "hello"},
+def _facts() -> dict:
+    return build_facts(
+        agent=SimpleNamespace(
+            id=uuid.uuid4(),
+            name="billing-agent",
+            organization_id=None,
+            owner_id=uuid.uuid4(),
+            is_active=True,
+            is_suspended=False,
+            metadata_json={"department": "finance", "tier": "gold"},
+        ),
+        tool=SimpleNamespace(
+            id=uuid.uuid4(),
+            name="refund.create",
+            organization_id=None,
+            owner_id=uuid.uuid4(),
+            is_active=True,
+        ),
+        request={"id": "req-1", "source_ip": "10.1.2.3"},
+        resource={"type": "tool", "name": "refund.create"},
+        context={"amount": 250, "currency": "USD"},
     )
 
 
-def test_empty_policy_set_denies_by_default() -> None:
-    result = evaluate_policies([], _context())
-    assert result == DecisionResult(GatewayDecision.DENY, None, "NO_MATCHING_ALLOW_POLICY")
-
-
-def test_matching_allow_policy_allows() -> None:
-    allow = _policy(effect=PolicyEffect.ALLOW)
-    assert evaluate_policies([allow], _context()).decision == GatewayDecision.ALLOW
-
-
-def test_deny_wins_over_allow_regardless_of_priority() -> None:
-    deny = _policy(effect=PolicyEffect.DENY, priority=999)
-    allow = _policy(effect=PolicyEffect.ALLOW, priority=1)
-    result = evaluate_policies([allow, deny], _context())
-    assert result.decision == GatewayDecision.DENY
-    assert result.policy_id == str(deny.id)
-
-
-def test_pending_approval_when_no_deny_matches() -> None:
-    pending = _policy(effect=PolicyEffect.PENDING_APPROVAL)
-    allow = _policy(effect=PolicyEffect.ALLOW)
-    assert (
-        evaluate_policies([allow, pending], _context()).decision == GatewayDecision.PENDING_APPROVAL
+def test_conditions_support_operators_and_missing_paths() -> None:
+    facts = _facts()
+    assert evaluate_conditions({"agent.metadata.department": "finance"}, facts)
+    assert evaluate_conditions({"context.amount": {"lte": 500}}, facts)
+    assert evaluate_conditions({"context.amount": {"gt": 500}}, facts) is False
+    assert evaluate_conditions({"tool.name": {"in": ["refund.create"]}}, facts)
+    assert evaluate_conditions({"request.source_ip": {"matches": r"^10\."}}, facts)
+    assert evaluate_conditions({"agent.metadata.missing": {"exists": False}}, facts)
+    assert evaluate_conditions({"agent.metadata.missing": "anything"}, facts) is False
+    assert evaluate_conditions(
+        {"all": [{"agent.metadata.department": "finance"}, {"context.amount": {"lt": 300}}]},
+        facts,
     )
-
-
-def test_inactive_policy_is_ignored() -> None:
-    inactive_allow = _policy(effect=PolicyEffect.ALLOW, is_active=False)
-    assert evaluate_policies([inactive_allow], _context()).decision == GatewayDecision.DENY
-
-
-def test_agent_scoped_policy_only_matches_its_agent() -> None:
-    agent_id = uuid.uuid4()
-    policy = _policy(effect=PolicyEffect.ALLOW, agent_id=agent_id)
-    assert (
-        evaluate_policies([policy], _context(agent_id=agent_id)).decision == GatewayDecision.ALLOW
+    assert evaluate_conditions(
+        {"any": [{"context.amount": {"gt": 1000}}, {"context.currency": "USD"}]}, facts
     )
-    assert evaluate_policies([policy], _context()).decision == GatewayDecision.DENY
+    assert evaluate_conditions({"not": {"context.amount": {"gt": 1000}}}, facts)
 
 
-def test_tool_scoped_policy_only_matches_its_tool() -> None:
-    tool_id = uuid.uuid4()
-    policy = _policy(effect=PolicyEffect.ALLOW, tool_id=tool_id)
-    assert evaluate_policies([policy], _context(tool_id=tool_id)).decision == GatewayDecision.ALLOW
-    assert evaluate_policies([policy], _context()).decision == GatewayDecision.DENY
+@pytest.mark.parametrize(
+    "conditions",
+    [
+        {"context.amount": {"gt": 1, "bogus": 1}},
+        {"all": []},
+        {"context.amount": {"in": "not-a-list"}},
+        {"request.source_ip": {"matches": "("}},
+        {"context.amount": {"gt": "not-a-number"}},
+    ],
+)
+def test_invalid_conditions_are_rejected(conditions: dict) -> None:
+    with pytest.raises(ConditionError):
+        validate_conditions(conditions)
 
 
-def test_role_scoped_policy_requires_owner_role() -> None:
-    policy = _policy(effect=PolicyEffect.ALLOW, role_id=OWNER_ROLE_ID)
-    assert evaluate_policies([policy], _context()).decision == GatewayDecision.ALLOW
-    other = _policy(effect=PolicyEffect.ALLOW, role_id=OWNER_ROLE_ID + 1)
-    assert evaluate_policies([other], _context()).decision == GatewayDecision.DENY
+def test_default_deny_without_any_policy() -> None:
+    result = PolicyEvaluator().evaluate([], _facts(), request_id="req-1")
+    assert result.decision == "DENY"
+    assert result.matched_policy_ids == []
+    assert "default deny" in result.reason.lower()
 
 
-def test_abac_condition_must_match() -> None:
-    conditions = {"attribute": "arguments.text", "op": "eq", "value": "hello"}
-    policy = _policy(effect=PolicyEffect.ALLOW, policy_type=PolicyType.ABAC, conditions=conditions)
-    assert (
-        evaluate_policies([policy], _context(arguments={"text": "hello"})).decision
-        == GatewayDecision.ALLOW
-    )
-    assert (
-        evaluate_policies([policy], _context(arguments={"text": "other"})).decision
-        == GatewayDecision.DENY
-    )
+def test_explicit_allow_and_version_binding() -> None:
+    version_id = uuid.uuid4()
+    policy = _snapshot(effect=PolicyEffect.ALLOW, version_id=version_id)
+    result = PolicyEvaluator().evaluate([policy], _facts(), request_id="req-1")
+    assert result.decision == "ALLOW"
+    assert result.matched_policy_version_id == str(version_id)
+    assert result.request_id == "req-1"
 
 
-def test_abac_compound_and_or_conditions() -> None:
-    conditions = {
-        "operator": "AND",
-        "conditions": [
-            {"attribute": "agent.metadata.environment", "op": "eq", "value": "test"},
-            {
-                "operator": "OR",
-                "conditions": [
-                    {"attribute": "arguments.text", "op": "eq", "value": "hello"},
-                    {"attribute": "arguments.text", "op": "eq", "value": "world"},
-                ],
-            },
-        ],
-    }
-    policy = _policy(effect=PolicyEffect.ALLOW, policy_type=PolicyType.ABAC, conditions=conditions)
-    assert (
-        evaluate_policies([policy], _context(arguments={"text": "world"})).decision
-        == GatewayDecision.ALLOW
-    )
-    assert (
-        evaluate_policies([policy], _context(arguments={"text": "nope"})).decision
-        == GatewayDecision.DENY
-    )
+def test_deny_wins_over_allow_even_at_lower_priority() -> None:
+    allow = _snapshot(effect=PolicyEffect.ALLOW, priority=1, name="allow")
+    deny = _snapshot(effect=PolicyEffect.DENY, priority=999, name="deny")
+    result = PolicyEvaluator().evaluate([allow, deny], _facts())
+    assert result.decision == "DENY"
+    assert "deny-wins" in result.reason
+    assert result.matched_policy_id == str(deny.id)
 
 
-def test_abac_missing_conditions_fails_closed() -> None:
-    policy = _policy(effect=PolicyEffect.ALLOW, policy_type=PolicyType.ABAC)
-    with pytest.raises(ValueError):
-        evaluate_policies([policy], _context())
+def test_approval_requirement_wins_over_allow_but_not_deny() -> None:
+    allow = _snapshot(effect=PolicyEffect.ALLOW, priority=1)
+    approval = _snapshot(effect=PolicyEffect.PENDING_APPROVAL, priority=50)
+    result = PolicyEvaluator().evaluate([allow, approval], _facts())
+    assert result.decision == "REQUIRE_APPROVAL"
+
+    deny = _snapshot(effect=PolicyEffect.DENY, priority=100)
+    result = PolicyEvaluator().evaluate([allow, approval, deny], _facts())
+    assert result.decision == "DENY"
 
 
-def test_abac_unsupported_shape_fails_closed() -> None:
-    policy = _policy(
+def test_conditions_filter_policies_and_non_matching_conditions_never_allow() -> None:
+    allow = _snapshot(
         effect=PolicyEffect.ALLOW,
-        policy_type=PolicyType.ABAC,
-        conditions={"unexpected": "shape"},
+        conditions={"agent.metadata.department": "engineering"},
     )
-    with pytest.raises(ValueError):
-        evaluate_policies([policy], _context())
+    result = PolicyEvaluator().evaluate([allow], _facts())
+    assert result.decision == "DENY"
+    assert result.matched_policy_ids == []
 
 
-def test_abac_unsupported_operator_fails_closed() -> None:
-    policy = _policy(
-        effect=PolicyEffect.ALLOW,
-        policy_type=PolicyType.ABAC,
-        conditions={"attribute": "arguments.text", "op": "regex", "value": ".*"},
-    )
-    with pytest.raises(ValueError):
-        evaluate_policies([policy], _context())
+def test_invalid_policy_conditions_fail_closed_with_explanation() -> None:
+    broken = _snapshot(effect=PolicyEffect.ALLOW, conditions={"all": []})
+    result = PolicyEvaluator().evaluate([broken], _facts())
+    assert result.decision == "DENY"
+    assert result.explanations[0]["error"] == "invalid_conditions"
+    assert result.explanations[0]["matched"] is False
 
 
-def test_comparison_operators_do_not_coerce_types() -> None:
-    conditions = {"attribute": "arguments.text", "op": "gt", "value": 1}
-    policy = _policy(effect=PolicyEffect.ALLOW, policy_type=PolicyType.ABAC, conditions=conditions)
-    assert (
-        evaluate_policies([policy], _context(arguments={"text": "100"})).decision
-        == GatewayDecision.DENY
-    )
-
-
-def test_evaluation_is_deterministic() -> None:
+def test_evaluation_is_deterministic_for_equal_priorities() -> None:
     policies = [
-        _policy(effect=PolicyEffect.ALLOW, priority=2),
-        _policy(effect=PolicyEffect.DENY, priority=2),
+        _snapshot(effect=PolicyEffect.ALLOW, priority=10, name=f"p{index}") for index in range(5)
     ]
-    context = _context()
-    assert evaluate_policies(policies, context) == evaluate_policies(policies, context)
+    evaluator = PolicyEvaluator()
+    first = evaluator.evaluate(policies, _facts())
+    second = evaluator.evaluate(list(reversed(policies)), _facts())
+    assert first.decision == second.decision
+    assert first.matched_policy_ids == second.matched_policy_ids
+    assert first.matched_policy_id == second.matched_policy_id

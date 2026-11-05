@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Annotated
 
 import anyio
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -53,10 +54,11 @@ async def create_agent_route(
     body: AgentCreate,
     session: DbSession,
     response: Response,
-    user: User = Depends(require_permission("agents", "create")),
+    request: Request,
+    user: Annotated[User, Depends(require_permission("agents", "create"))],
 ) -> AgentCreatedResponse:
     response.headers["Cache-Control"] = "no-store"
-    agent, raw_key = await create_agent(session, user, body)
+    agent, raw_key = await create_agent(session, user, body, request)
     await session.commit()
     return AgentCreatedResponse(data=serialize(agent), api_key=raw_key)
 
@@ -64,11 +66,13 @@ async def create_agent_route(
 @router.get("", response_model=AgentListResponse)
 async def list_agents_route(
     session: DbSession,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=25, ge=1, le=100),
-    user: User = Depends(require_permission("agents", "read")),
+    *,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 25,
+    search: Annotated[str | None, Query(max_length=200)] = None,
+    user: Annotated[User, Depends(require_permission("agents", "read"))],
 ) -> AgentListResponse:
-    agents, total = await list_owned_agents(session, user, page, page_size)
+    agents, total = await list_owned_agents(session, user, page, page_size, search)
     return AgentListResponse(
         data=[serialize(agent) for agent in agents],
         meta={"page": page, "page_size": page_size, "total": total},
@@ -79,9 +83,9 @@ async def list_agents_route(
 async def get_agent_route(
     agent_id: uuid.UUID,
     session: DbSession,
-    user: User = Depends(require_permission("agents", "read")),
+    user: Annotated[User, Depends(require_permission("agents", "read"))],
 ) -> AgentResponse:
-    agent = await get_agent(session, user.id, agent_id)
+    agent = await get_agent(session, user.id, agent_id, user.organization_id)
     if agent is None:
         raise NotFoundError()
     return serialize(agent)
@@ -91,10 +95,11 @@ async def get_agent_route(
 async def update_agent_route(
     agent_id: uuid.UUID,
     body: AgentUpdate,
+    request: Request,
     session: DbSession,
-    user: User = Depends(require_permission("agents", "update")),
+    user: Annotated[User, Depends(require_permission("agents", "update"))],
 ) -> AgentResponse:
-    agent = await update_agent(session, user, agent_id, body)
+    agent = await update_agent(session, user, agent_id, body, request)
     await session.commit()
     return serialize(agent)
 
@@ -105,7 +110,7 @@ async def suspend_agent_route(
     body: SuspensionRequest,
     request: Request,
     session: DbSession,
-    user: User = Depends(require_permission("agents", "suspend")),
+    user: Annotated[User, Depends(require_permission("agents", "suspend"))],
 ) -> AgentResponse:
     agent = await set_suspension(session, user, agent_id, body, request, True)
     await session.commit()
@@ -118,7 +123,7 @@ async def resume_agent_route(
     body: SuspensionRequest,
     request: Request,
     session: DbSession,
-    user: User = Depends(require_permission("agents", "suspend")),
+    user: Annotated[User, Depends(require_permission("agents", "suspend"))],
 ) -> AgentResponse:
     agent = await set_suspension(session, user, agent_id, body, request, False)
     await session.commit()
@@ -131,15 +136,16 @@ async def rotate_key_route(
     request: Request,
     response: Response,
     session: DbSession,
-    user: User = Depends(require_permission("agents", "update")),
+    user: Annotated[User, Depends(require_permission("agents", "update"))],
 ) -> ApiKeyResponse:
     response.headers["Cache-Control"] = "no-store"
-    agent = await get_agent(session, user.id, agent_id)
+    agent = await get_agent(session, user.id, agent_id, user.organization_id)
     if agent is None:
         raise NotFoundError()
-    raw_key, hashed_key = await anyio.to_thread.run_sync(generate_api_key)
-    agent.api_key_hash = hashed_key
-    agent.api_key_fingerprint = fingerprint_api_key(raw_key)
+
+    new_key, key_hash = await anyio.to_thread.run_sync(generate_api_key)
+    agent.api_key_hash = key_hash
+    agent.api_key_fingerprint = fingerprint_api_key(new_key)
     await append_security_event(
         session,
         event_type="AGENT_API_KEY_ROTATED",
@@ -151,7 +157,7 @@ async def rotate_key_route(
         source_ip=request.client.host if request.client else None,
     )
     await session.commit()
-    return ApiKeyResponse(data=serialize(agent), api_key=raw_key)
+    return ApiKeyResponse(data=serialize(agent), api_key=new_key)
 
 
 @router.delete("/{agent_id}", status_code=204)
@@ -159,7 +165,7 @@ async def delete_agent_route(
     agent_id: uuid.UUID,
     request: Request,
     session: DbSession,
-    user: User = Depends(require_permission("agents", "delete")),
+    user: Annotated[User, Depends(require_permission("agents", "delete"))],
 ) -> Response:
     await deactivate_agent(session, user, agent_id, request)
     await session.commit()

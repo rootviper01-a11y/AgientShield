@@ -29,7 +29,6 @@ from starlette.responses import Response
 
 from app.config import get_settings
 from app.core.errors import AgentShieldError
-from app.core.middleware import RequestBodyLimitMiddleware
 from app.core.redis_client import close_redis, get_redis, init_redis
 from app.db.session import check_db, close_db, init_db
 
@@ -93,12 +92,14 @@ def create_app() -> FastAPI:
         allow_origins=settings.allowed_origins,
         allow_credentials=True,  # Needed for session cookies
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
-        allow_headers=["Content-Type", "X-Request-ID", "X-CSRF-Token"],
+        allow_headers=[
+            "Content-Type",
+            "X-Request-ID",
+            "X-CSRF-Token",
+            "X-Agent-ID",
+            "X-Agent-API-Key",
+        ],
         expose_headers=["X-Request-ID"],
-    )
-    app.add_middleware(
-        RequestBodyLimitMiddleware,
-        max_body_bytes=settings.max_request_body_bytes,
     )
 
     # -----------------------------------------------------------
@@ -138,6 +139,24 @@ def create_app() -> FastAPI:
             else str(uuid.uuid4())
         )
         request.state.request_id = request_id
+        content_length = request.headers.get("content-length")
+        if (
+            content_length
+            and content_length.isdigit()
+            and int(content_length) > settings.max_request_body_bytes
+        ):
+            oversized = JSONResponse(
+                status_code=413,
+                content={
+                    "error": {
+                        "code": "PAYLOAD_TOO_LARGE",
+                        "message": "Request body exceeds the allowed size.",
+                    },
+                    "request_id": request_id,
+                },
+            )
+            oversized.headers["X-Request-ID"] = request_id
+            return oversized
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
         return response
@@ -156,7 +175,7 @@ def create_app() -> FastAPI:
         return JSONResponse(
             status_code=exc.status_code,
             content={
-                "error": {"code": exc.code, "message": type(exc).message},
+                "error": {"code": exc.code, "message": exc.message},
                 "request_id": getattr(request.state, "request_id", None),
             },
         )

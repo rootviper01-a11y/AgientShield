@@ -4,7 +4,7 @@
  * Design rules:
  * - All backend calls go through this client — never raw fetch() in components
  * - Session cookie is sent automatically (credentials: "include")
- * - CSRF token is retained in memory and included on mutating requests
+ * - CSRF token is obtained from the authenticated backend and sent on mutations
  * - Errors are typed and never expose internal backend details to UI state
  * - No security decisions are made in this file — it only fetches data
  */
@@ -29,18 +29,45 @@ export class ApiClientError extends Error {
 
 async function request<T>(path: string, options: RequestInit = {}, unwrapData = true): Promise<T> {
   const url = `${API_BASE}${path}`;
-  const headers = new Headers(options.headers);
-  if (options.body !== undefined && !headers.has("Content-Type")) {
-    headers.set("Content-Type", "application/json");
-  }
+
+  const headers: HeadersInit = {
+    "Content-Type": "application/json",
+    ...options.headers,
+  };
 
   // Include CSRF token on mutating requests
   const method = (options.method ?? "GET").toUpperCase();
-  if (path !== "/auth/login" && ["POST", "PATCH", "PUT", "DELETE"].includes(method)) {
-    if (!csrfToken) {
-      csrfToken = await fetchCsrfToken();
+  if (["POST", "PATCH", "PUT", "DELETE"].includes(method)) {
+    if (path !== "/auth/login") {
+      if (!csrfToken) {
+        const csrfResponse = await fetch(`${API_BASE}/auth/csrf`, {
+          credentials: "include",
+          cache: "no-store",
+        });
+        if (!csrfResponse.ok) {
+          throw new ApiClientError(csrfResponse.status, {
+            code: "CSRF_TOKEN_UNAVAILABLE",
+            message: "Unable to validate this request. Please sign in again.",
+          });
+        }
+        const csrfBody = await csrfResponse.json();
+        if (typeof csrfBody.csrf_token !== "string" || csrfBody.csrf_token.length === 0) {
+          throw new ApiClientError(csrfResponse.status, {
+            code: "CSRF_TOKEN_UNAVAILABLE",
+            message: "Unable to validate this request. Please sign in again.",
+          });
+        }
+        csrfToken = csrfBody.csrf_token;
+      }
+      const token = csrfToken;
+      if (!token) {
+        throw new ApiClientError(401, {
+          code: "CSRF_TOKEN_UNAVAILABLE",
+          message: "Unable to validate this request. Please sign in again.",
+        });
+      }
+      (headers as Record<string, string>)["X-CSRF-Token"] = token;
     }
-    headers.set("X-CSRF-Token", csrfToken);
   }
 
   const response = await fetch(url, {
@@ -53,7 +80,12 @@ async function request<T>(path: string, options: RequestInit = {}, unwrapData = 
     const body = await response.json().catch(() => ({
       error: { code: "UNKNOWN_ERROR", message: "An unexpected error occurred." },
     }));
-    throw new ApiClientError(response.status, body.error ?? body);
+    const apiError = body.error ?? body;
+    if (response.status === 401 && path !== "/auth/login" && typeof window !== "undefined") {
+      csrfToken = null;
+      window.location.assign("/login?reason=expired");
+    }
+    throw new ApiClientError(response.status, apiError);
   }
 
   // 204 No Content
@@ -62,94 +94,81 @@ async function request<T>(path: string, options: RequestInit = {}, unwrapData = 
   }
 
   const data = await response.json();
+  if (typeof data.csrf_token === "string") {
+    csrfToken = data.csrf_token;
+  }
   return (unwrapData ? (data.data ?? data) : data) as T;
 }
-
-/**
- * Fetch a paginated backend collection without unwrapping the envelope.
- *
- * Backend list endpoints return `{ data: [...], meta: { page, page_size, total } }`.
- * The generic `request` helper unwraps `data.data`, which would discard `meta`.
- */
-async function requestPage<T>(
-  path: string,
-  params?: Record<string, string | number | undefined>,
-): Promise<PaginatedResponse<T>> {
-  const query = new URLSearchParams();
-  for (const [key, value] of Object.entries(params ?? {})) {
-    if (value !== undefined && value !== "") {
-      query.set(key, String(value));
-    }
-  }
-  const qs = query.toString();
-  return request<PaginatedResponse<T>>(`${path}${qs ? `?${qs}` : ""}`, {}, false);
-}
-
-async function fetchCsrfToken(): Promise<string> {
-  const response = await fetch(`${API_BASE}/auth/csrf`, {
-    credentials: "include",
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    throw new ApiClientError(response.status, {
-      code: "CSRF_TOKEN_UNAVAILABLE",
-      message: "A security token could not be obtained.",
-    });
-  }
-  const body = (await response.json()) as { csrf_token: string };
-  return body.csrf_token;
-}
-
-type LoginResponse = { data: User; csrf_token: string };
 
 // ---------------------------------------------------------------
 // Auth
 // ---------------------------------------------------------------
 export const auth = {
-  login: async (email: string, password: string): Promise<User> => {
-    const response = await request<LoginResponse>(
-      "/auth/login",
-      {
-        method: "POST",
-        body: JSON.stringify({ email, password }),
-      },
-      false,
-    );
-    csrfToken = response.csrf_token;
-    return response.data;
-  },
+  login: (email: string, password: string) =>
+    request<User>("/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ email, password }),
+    }),
 
-  logout: async (): Promise<void> => {
-    await request<void>("/auth/logout", { method: "POST" });
-    csrfToken = null;
-  },
+  logout: () => request<void>("/auth/logout", { method: "POST" }),
 
   me: () => request<User>("/auth/me"),
 
-  refresh: async (): Promise<User> => {
-    const response = await request<LoginResponse>(
-      "/auth/refresh",
-      {
-        method: "POST",
-      },
-      false,
-    );
-    csrfToken = response.csrf_token;
-    return response.data;
-  },
+  permissions: () => request<PermissionGrant[]>("/api/v1/me/permissions"),
+
+  changePassword: (current_password: string, new_password: string) =>
+    request<void>("/auth/change-password", {
+      method: "POST",
+      body: JSON.stringify({ current_password, new_password }),
+    }),
 };
 
 // ---------------------------------------------------------------
 // Agents
 // ---------------------------------------------------------------
 export const agents = {
-  list: (params?: { page?: number; page_size?: number }) =>
-    requestPage<Agent>("/api/v1/agents", params),
+  list: (params?: PageParams) => {
+    const query = new URLSearchParams();
+    if (params?.page) query.set("page", String(params.page));
+    if (params?.page_size) query.set("page_size", String(params.page_size));
+    if (params?.search) query.set("search", params.search);
+    const qs = query.toString();
+    return request<{ data: Agent[]; meta: { page: number; page_size: number; total: number } }>(
+      `/api/v1/agents${qs ? `?${qs}` : ""}`,
+      {},
+      false,
+    ).then(({ data, meta }) => ({
+      items: data,
+      total: meta.total,
+      page: meta.page,
+      limit: meta.page_size,
+    }));
+  },
 
   get: (id: string) => request<Agent>(`/api/v1/agents/${id}`),
 
-  create: async (data: CreateAgentPayload): Promise<AgentWithKey> => {
-    const response = await request<{ data: Agent; api_key: string }>(
+  update: (id: string, data: Partial<Pick<Agent, "name" | "description" | "metadata">>) =>
+    request<Agent>(`/api/v1/agents/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
+
+  registeredTools: (id: string) =>
+    request<{ data: (ToolRecord & { is_allowed: boolean })[] }>(
+      `/api/v1/registry/agents/${id}/tools`,
+      {},
+      false,
+    ).then((result) => result.data),
+
+  configureTools: (id: string, tool_ids: string[]) =>
+    request<{ data: string[] }>(
+      `/api/v1/registry/agents/${id}/tools`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ tool_ids }),
+      },
+      false,
+    ),
+
+  create: async (data: CreateAgentPayload) => {
+    const result = await request<{ data: Agent; api_key: string }>(
       "/api/v1/agents",
       {
         method: "POST",
@@ -157,7 +176,7 @@ export const agents = {
       },
       false,
     );
-    return { ...response.data, api_key: response.api_key };
+    return { ...result.data, api_key: result.api_key };
   },
 
   suspend: (id: string, reason: string) =>
@@ -166,19 +185,21 @@ export const agents = {
       body: JSON.stringify({ reason }),
     }),
 
-  resume: (id: string, reason: string) =>
-    request<Agent>(`/api/v1/agents/${id}/resume`, {
-      method: "POST",
-      body: JSON.stringify({ reason }),
-    }),
+  resume: (id: string, reason = "Agent resumed") =>
+  request<Agent>(`/api/v1/agents/${id}/resume`, {
+    method: "POST",
+    body: JSON.stringify({ reason }),
+  }),
 
-  rotateKey: async (id: string): Promise<{ api_key: string }> => {
-    const response = await request<{ data: Agent; api_key: string }>(
+  rotateKey: async (id: string) => {
+    const result = await request<{ data: Agent; api_key: string }>(
       `/api/v1/agents/${id}/rotate-key`,
-      { method: "POST" },
+      {
+        method: "POST",
+      },
       false,
     );
-    return { api_key: response.api_key };
+    return { api_key: result.api_key };
   },
 };
 
@@ -186,8 +207,8 @@ export const agents = {
 // Approvals
 // ---------------------------------------------------------------
 export const approvals = {
-  list: (params?: { page?: number; page_size?: number }) =>
-    requestPage<ApprovalRequest>("/api/v1/approvals", params),
+  list: (params?: PageParams) =>
+    request<PageResponse<ApprovalRequest>>(`/api/v1/approvals${queryString(params)}`, {}, false),
 
   approve: (id: string, note?: string) =>
     request<ApprovalRequest>(`/api/v1/approvals/${id}/approve`, {
@@ -206,16 +227,57 @@ export const approvals = {
 // Audit log
 // ---------------------------------------------------------------
 export const auditLog = {
-  list: (params?: AuditLogParams) =>
-    requestPage<ToolCallEvent>("/api/v1/audit-log", {
-      page: params?.page,
-      page_size: params?.page_size,
-      agent_id: params?.agent_id,
-      decision: params?.decision,
-      date_from: params?.date_from,
-      date_to: params?.date_to,
-    }),
+  list: (params?: AuditLogParams) => {
+    const qs = queryString(params);
+    return request<PageResponse<AuditEntry>>(`/api/v1/audit-log${qs}`, {}, false);
+  },
 };
+
+export const tools = {
+  list: (params?: PageParams) =>
+    request<PageResponse<ToolRecord>>(`/api/v1/tools${queryString(params)}`, {}, false),
+  create: (data: CreateToolPayload) =>
+    request<ToolRecord>(
+      "/api/v1/registry/tools",
+      { method: "POST", body: JSON.stringify(data) },
+      false,
+    ),
+  update: (id: string, data: Partial<Pick<ToolRecord, "description" | "schema_json">>) =>
+    request<ToolRecord>(
+      `/api/v1/registry/tools/${id}`,
+      { method: "PATCH", body: JSON.stringify(data) },
+      false,
+    ),
+};
+
+export const policies = {
+  list: (params?: PageParams) =>
+    request<PageResponse<PolicyRecord>>(`/api/v1/policies${queryString(params)}`, {}, false),
+};
+
+export const authorizationEvents = {
+  list: (params?: AuditLogParams) =>
+    request<PageResponse<ToolCallEvent>>(
+      `/api/v1/authorization-events${queryString(params)}`,
+      {},
+      false,
+    ),
+};
+
+export const threatSignals = {
+  list: (params?: PageParams) =>
+    request<PageResponse<SecurityEvent>>(`/api/v1/threat-signals${queryString(params)}`, {}, false),
+};
+
+function queryString(params?: Record<string, string | number | undefined>): string {
+  if (!params) return "";
+  const query = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== "") query.set(key, String(value));
+  }
+  const value = query.toString();
+  return value ? `?${value}` : "";
+}
 
 // ---------------------------------------------------------------
 // Shared types (mirrors backend Pydantic schemas)
@@ -224,9 +286,11 @@ export type User = {
   id: string;
   email: string;
   full_name: string | null;
-  is_active?: boolean;
+  is_active: boolean;
   roles: string[];
 };
+
+export type PermissionGrant = [resource: string, permission: string];
 
 export type Agent = {
   id: string;
@@ -249,6 +313,12 @@ export type CreateAgentPayload = {
   description?: string;
 };
 
+export type CreateToolPayload = {
+  name: string;
+  description?: string;
+  schema_json: Record<string, unknown>;
+};
+
 export type ApprovalRequest = {
   id: string;
   status: "PENDING" | "APPROVED" | "REJECTED" | "EXPIRED";
@@ -258,39 +328,85 @@ export type ApprovalRequest = {
   reviewed_by_id: string | null;
   reviewed_at: string | null;
   review_note: string | null;
+  agent_id: string;
+  agent_name: string;
+  tool_name: string;
+  decision_reason: string | null;
+  risk_score: number;
 };
 
 export type ToolCallEvent = {
   id: string;
-  created_at: string;
   agent_id: string;
-  tool_id: string | null;
   tool_name_snapshot: string;
   decision: "ALLOW" | "DENY" | "PENDING_APPROVAL" | "EXPIRED";
   decision_reason: string | null;
-  matched_policy_id: string | null;
-  matched_policy_version_id: string | null;
   risk_score: number;
-  risk_signals_json: Record<string, unknown>;
-  arguments_hash: string;
-  request_id: string | null;
-  caller_ip: string | null;
+  created_at: string;
 };
 
-export type PaginatedResponse<T> = {
+export type PageResponse<T> = {
   data: T[];
-  meta: {
-    page: number;
-    page_size: number;
-    total: number;
-  };
+  meta: { page: number; page_size: number; total: number };
 };
+export type PageParams = { page?: number; page_size?: number; search?: string };
 
 export type AuditLogParams = {
   page?: number;
   page_size?: number;
   agent_id?: string;
   decision?: string;
+  severity?: string;
+  search?: string;
   date_from?: string;
   date_to?: string;
+};
+
+export type ToolRecord = {
+  id: string;
+  name: string;
+  description: string | null;
+  schema_json: Record<string, unknown>;
+  is_active: boolean;
+  owner_id?: string | null;
+  can_update?: boolean;
+};
+export type PolicyRecord = {
+  id: string;
+  name: string;
+  description: string | null;
+  type: "RBAC" | "ABAC";
+  effect: "ALLOW" | "DENY" | "PENDING_APPROVAL";
+  priority: number;
+  conditions_json: Record<string, unknown> | null;
+  role_id: number | null;
+  tool_id: string | null;
+  agent_id: string | null;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+};
+export type SecurityEvent = {
+  id: string;
+  occurred_at: string;
+  event_type: string;
+  severity: "LOW" | "MEDIUM" | "HIGH" | "CRITICAL";
+  agent_id: string | null;
+  actor_user_id: string | null;
+  request_id: string | null;
+  metadata_json: Record<string, unknown>;
+};
+export type AuditEntry = {
+  id: string;
+  occurred_at: string;
+  kind: "AUTHORIZATION" | "SECURITY";
+  event_type: string;
+  severity: string;
+  decision: ToolCallEvent["decision"] | null;
+  agent_id: string | null;
+  actor_user_id: string | null;
+  tool_name: string | null;
+  reason: string | null;
+  risk_score: number | null;
+  request_id: string | null;
 };

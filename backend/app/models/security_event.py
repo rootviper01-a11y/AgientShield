@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import CheckConstraint, DateTime, ForeignKey, String, func
 from sqlalchemy.dialects.postgresql import INET, JSONB, UUID
@@ -40,7 +41,7 @@ class SecurityEvent(UUIDPrimaryKeyMixin, Base):
     )
     request_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
     source_ip: Mapped[str | None] = mapped_column(INET(), nullable=True)
-    metadata_json: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
 
     actor_user: Mapped[User | None] = relationship(lazy="select")
     agent: Mapped[Agent | None] = relationship(lazy="select")

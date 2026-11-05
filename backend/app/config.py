@@ -17,6 +17,10 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 
+# The value `.env.example` ships with. It is never a valid production secret; the
+# guard below rejects it so a placeholder cannot reach a real deployment.
+DEFAULT_ENV_PLACEHOLDER = "REPLACE_WITH_GENERATED_SECRET_KEY"
+
 
 class Environment(str, Enum):
     DEVELOPMENT = "development"
@@ -62,6 +66,8 @@ class Settings(BaseSettings):
     require_approval_for_risk_score_above: float = 0.7
     injection_risk_threshold: float = 0.8
     approval_ttl_seconds: int = 900
+    gateway_execution_timeout_seconds: int = 30
+    gateway_max_tool_arguments_bytes: int = 262_144
 
     # ---------------------------------------------------------------
     # Rate limiting
@@ -115,7 +121,21 @@ class Settings(BaseSettings):
     @classmethod
     def approval_ttl_is_bounded(cls, value: int) -> int:
         if not 60 <= value <= 86_400:
-            raise ValueError("APPROVAL_TTL_SECONDS must be between 60 and 86400")
+            raise ValueError("APPROVAL_TTL_SECONDS must be between 60 and 86400 seconds")
+        return value
+
+    @field_validator("gateway_execution_timeout_seconds")
+    @classmethod
+    def execution_timeout_is_bounded(cls, value: int) -> int:
+        if not 1 <= value <= 300:
+            raise ValueError("GATEWAY_EXECUTION_TIMEOUT_SECONDS must be between 1 and 300")
+        return value
+
+    @field_validator("gateway_max_tool_arguments_bytes")
+    @classmethod
+    def tool_arguments_limit_is_bounded(cls, value: int) -> int:
+        if not 1_024 <= value <= 10_485_760:
+            raise ValueError("GATEWAY_MAX_TOOL_ARGUMENTS_BYTES must be between 1024 and 10485760")
         return value
 
     @field_validator("rate_limit_login_per_minute")
@@ -128,7 +148,7 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def warn_if_development_defaults_in_production(self) -> Settings:
         if self.environment == Environment.PRODUCTION:
-            if self.secret_key == "REPLACE_WITH_GENERATED_SECRET_KEY":  # noqa: S105
+            if self.secret_key == DEFAULT_ENV_PLACEHOLDER:
                 raise ValueError("Cannot use placeholder SECRET_KEY in production")
             if not self.allowed_origins or any(
                 not origin.startswith("https://") for origin in self.allowed_origins

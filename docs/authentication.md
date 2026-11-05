@@ -41,6 +41,10 @@ to bootstrap if a super administrator already exists and never accepts the
 password as a command-line argument. User and role mutations require server-side
 permissions and are audit logged. Do not accept role assignments from ordinary
 user creation or profile-update requests.
+An operator cannot edit the permission grants of a role currently assigned to
+their own account; permission changes to that role are recorded as blocked
+privilege changes. Role administrators must use a separate role they do not
+hold to change their own effective permissions.
 
 ## Current limitations
 

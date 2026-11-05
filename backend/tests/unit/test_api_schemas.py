@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 import pytest
 from pydantic import ValidationError
 
+from app.api.registry import ToolCreate
 from app.schemas.agents import AgentCreate, AgentResponse, AgentUpdate
 from app.schemas.auth import ChangePasswordRequest, LoginRequest
 from app.schemas.roles import RoleCreate
@@ -17,6 +18,17 @@ from app.schemas.users import UserCreate, UserUpdate
 def test_agent_create_rejects_unknown_fields() -> None:
     with pytest.raises(ValidationError):
         AgentCreate.model_validate({"name": "valid", "api_key_hash": "do-not-accept"})
+
+
+def test_agent_registry_names_and_tool_schema_are_validated() -> None:
+    with pytest.raises(ValidationError):
+        AgentCreate.model_validate({"name": "../external-agent"})
+    with pytest.raises(ValidationError):
+        ToolCreate.model_validate({"name": "tool name", "schema_json": {"type": "object"}})
+    with pytest.raises(ValidationError):
+        ToolCreate.model_validate({"name": "valid_tool", "schema_json": {"type": "unknown"}})
+    tool = ToolCreate.model_validate({"name": "valid_tool", "schema_json": {"type": "object"}})
+    assert tool.name == "valid_tool"
 
 
 def test_agent_update_accepts_only_mutable_fields() -> None:

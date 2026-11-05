@@ -1,10 +1,16 @@
 import type { NextConfig } from "next";
 
+const standaloneOutput = process.env.NEXT_STANDALONE_OUTPUT !== "false";
+
 const nextConfig: NextConfig = {
-  output: "standalone",
+  // Docker keeps standalone packaging; local builds can opt out of copying the
+  // traced node_modules tree with NEXT_STANDALONE_OUTPUT=false.
+  output: standaloneOutput ? "standalone" : undefined,
 
   // Strict mode for React — catches common errors in development
   reactStrictMode: true,
+  // Keep builds predictable on smaller Windows development hosts.
+  experimental: { cpus: 1 },
 
   // Security headers applied to all responses
   async headers() {
@@ -42,7 +48,7 @@ const nextConfig: NextConfig = {
     return [
       {
         source: "/",
-        destination: "/agents",
+        destination: "/overview",
         permanent: false,
       },
     ];

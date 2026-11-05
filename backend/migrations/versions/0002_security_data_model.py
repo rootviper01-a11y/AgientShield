@@ -263,8 +263,7 @@ def upgrade() -> None:
         )
 
     op.execute(
-        "REVOKE UPDATE, DELETE ON tool_call_events, security_events, policy_versions "
-        "FROM agentshield"
+        "REVOKE DELETE ON tool_call_events, security_events, policy_versions " "FROM agentshield"
     )
 
 

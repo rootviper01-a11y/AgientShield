@@ -8,7 +8,16 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.models.policy import PolicyEffect, PolicyType
-from app.policies.engine import validate_conditions
+from app.policies.conditions import ConditionError
+from app.policies.conditions import validate_conditions as _validate_condition_document
+
+
+def _conditions_are_valid(conditions: dict[str, object] | None) -> bool:
+    try:
+        _validate_condition_document(conditions)
+        return True
+    except ConditionError:
+        return False
 
 
 class PolicyFields(BaseModel):
@@ -29,7 +38,7 @@ class PolicyFields(BaseModel):
         if self.type == PolicyType.RBAC and self.role_id is None:
             raise ValueError("RBAC policies require a role_id.")
         if self.type == PolicyType.ABAC:
-            if self.conditions_json is None or not validate_conditions(self.conditions_json):
+            if self.conditions_json is None or not _conditions_are_valid(self.conditions_json):
                 raise ValueError("ABAC policies require supported conditions.")
         elif self.conditions_json is not None:
             raise ValueError("RBAC policies cannot include ABAC conditions.")

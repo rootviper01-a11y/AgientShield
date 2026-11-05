@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request, Response
 
@@ -32,10 +33,11 @@ router = APIRouter(prefix="/tools")
 @router.get("", response_model=ToolPage)
 async def list_tools_route(
     session: DbSession,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=25, ge=1, le=100),
-    include_inactive: bool = False,
-    _actor: User = Depends(require_permission("tools", "read")),
+    *,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 25,
+    include_inactive: Annotated[bool, Query()] = False,
+    _actor: Annotated[User, Depends(require_permission("tools", "read"))],
 ) -> ToolPage:
     tools, total = await list_tool_page(session, page, page_size, not include_inactive)
     return ToolPage(
@@ -49,7 +51,7 @@ async def create_tool_route(
     body: ToolCreate,
     request: Request,
     session: DbSession,
-    actor: User = Depends(require_permission("tools", "create")),
+    actor: Annotated[User, Depends(require_permission("tools", "create"))],
 ) -> ToolResponse:
     tool = await create_tool(session, actor, body, request)
     await session.commit()
@@ -60,7 +62,7 @@ async def create_tool_route(
 async def get_tool_route(
     tool_id: uuid.UUID,
     session: DbSession,
-    _actor: User = Depends(require_permission("tools", "read")),
+    _actor: Annotated[User, Depends(require_permission("tools", "read"))],
 ) -> ToolResponse:
     tool = await get_tool(session, tool_id)
     if tool is None:
@@ -76,7 +78,7 @@ async def update_tool_route(
     body: ToolUpdate,
     request: Request,
     session: DbSession,
-    actor: User = Depends(require_permission("tools", "update")),
+    actor: Annotated[User, Depends(require_permission("tools", "update"))],
 ) -> ToolResponse:
     tool = await update_tool(session, actor, tool_id, body, request)
     await session.commit()
@@ -88,7 +90,7 @@ async def deactivate_tool_route(
     tool_id: uuid.UUID,
     request: Request,
     session: DbSession,
-    actor: User = Depends(require_permission("tools", "delete")),
+    actor: Annotated[User, Depends(require_permission("tools", "delete"))],
 ) -> Response:
     await deactivate_tool(session, actor, tool_id, request)
     await session.commit()
@@ -102,7 +104,7 @@ async def set_agent_tool_permission_route(
     body: AgentToolPermissionRequest,
     request: Request,
     session: DbSession,
-    actor: User = Depends(require_permission("agents", "update")),
+    actor: Annotated[User, Depends(require_permission("agents", "update"))],
 ) -> AgentToolPermissionResponse:
     permission = await set_agent_tool_permission(
         session, actor, agent_id, tool_id, body.is_allowed, request

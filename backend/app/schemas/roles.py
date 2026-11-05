@@ -89,3 +89,8 @@ class RoleResponse(BaseModel):
     name: str
     description: str | None
     permissions: list[PermissionResponse]
+
+
+class RolePage(BaseModel):
+    data: list[RoleResponse]
+    meta: dict[str, int]

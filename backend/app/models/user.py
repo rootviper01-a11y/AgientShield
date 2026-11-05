@@ -27,11 +27,25 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     full_name: Mapped[str | None] = mapped_column(String(200), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     last_login: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
 
     # Relationships
-    user_roles: Mapped[list[UserRole]] = relationship(back_populates="user", lazy="selectin")
+    user_roles: Mapped[list[UserRole]] = relationship(
+        back_populates="user",
+        lazy="selectin",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
     owned_agents: Mapped[list[Agent]] = relationship(
-        back_populates="owner", foreign_keys="Agent.owner_id", lazy="select"
+        back_populates="owner", lazy="select", foreign_keys="Agent.owner_id"
+    )
+    organization: Mapped[Organization | None] = relationship(
+        back_populates="users", lazy="selectin"
     )
 
     def __repr__(self) -> str:
@@ -98,3 +112,4 @@ class RolePermission(Base):
 
 # Circular import resolution — import Agent here so SQLAlchemy can resolve relationship
 from app.models.agent import Agent  # noqa: E402, F401
+from app.models.organization import Organization  # noqa: E402, F401

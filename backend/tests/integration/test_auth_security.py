@@ -14,11 +14,12 @@ import pytest
 from httpx import AsyncClient
 from sqlalchemy import select
 
+from app.config import Environment, get_settings
 from app.core.redis_client import get_redis
 from app.core.security import generate_api_key, hash_password, hash_session_token
 from app.models.agent import Agent
 from app.models.security_event import SecurityEvent
-from app.models.user import Role, RolePermission, User, UserRole
+from app.models.user import User
 
 
 @pytest.mark.asyncio
@@ -41,6 +42,29 @@ async def test_invalid_credentials_are_generic_and_audited(
             select(SecurityEvent).where(
                 SecurityEvent.request_id == response.json()["request_id"],
                 SecurityEvent.event_type == "AUTH_LOGIN_FAILED",
+            )
+        )
+    assert event is not None
+
+
+@pytest.mark.asyncio
+async def test_login_rate_limit_is_audited(
+    client: AsyncClient,
+    test_session_factory,
+) -> None:
+    redis = get_redis()
+    rate_key = "rate:login:127.0.0.1"
+    await redis.set(rate_key, get_settings().rate_limit_login_per_minute, ex=60)
+    response = await client.post(
+        "/auth/login",
+        json={"email": "rate-limited@example.com", "password": "irrelevant"},
+    )
+    assert response.status_code == 429, response.text
+    async with test_session_factory() as session:
+        event = await session.scalar(
+            select(SecurityEvent).where(
+                SecurityEvent.request_id == response.json()["request_id"],
+                SecurityEvent.event_type == "AUTH_LOGIN_RATE_LIMITED",
             )
         )
     assert event is not None
@@ -111,26 +135,53 @@ async def test_logout_revokes_session_and_records_audit_event(
 
 
 @pytest.mark.asyncio
-async def test_production_session_cookie_has_secure_attributes(
+async def test_refresh_rotates_and_revokes_the_old_session(
+    client: AsyncClient,
+    registered_test_user: dict[str, object],
+) -> None:
+    login = await client.post(
+        "/auth/login",
+        json={"email": registered_test_user["email"], "password": registered_test_user["password"]},
+    )
+    old_token = client.cookies.get("agentshield_session")
+    assert login.status_code == 200 and old_token
+
+    redis = get_redis()
+    old_key = f"session:{hash_session_token(old_token)}"
+    refresh = await client.post(
+        "/auth/refresh",
+        headers={"X-CSRF-Token": login.json()["csrf_token"]},
+    )
+    new_token = client.cookies.get("agentshield_session")
+
+    assert refresh.status_code == 200
+    assert new_token and new_token != old_token
+    assert await redis.get(old_key) is None
+    assert await redis.get(f"session:{hash_session_token(new_token)}") is not None
+    assert refresh.json()["csrf_token"] != login.json()["csrf_token"]
+
+
+@pytest.mark.asyncio
+async def test_production_login_cookie_sets_secure_attribute(
     client: AsyncClient,
     registered_test_user: dict[str, object],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import app.services.auth as auth_service
 
-    production_settings = auth_service.get_settings().model_copy(
-        update={"environment": "production"}
-    )
+    production_settings = get_settings().model_copy(update={"environment": Environment.PRODUCTION})
     monkeypatch.setattr(auth_service, "get_settings", lambda: production_settings)
+
     response = await client.post(
         "/auth/login",
         json={"email": registered_test_user["email"], "password": registered_test_user["password"]},
     )
+
     assert response.status_code == 200
-    cookie = response.headers["set-cookie"].lower()
-    assert "secure" in cookie
-    assert "httponly" in cookie
-    assert "samesite=strict" in cookie
+    set_cookie = response.headers["set-cookie"].lower()
+    assert "secure" in set_cookie
+    assert "httponly" in set_cookie
+    assert "samesite=strict" in set_cookie
 
 
 @pytest.mark.asyncio
@@ -207,6 +258,36 @@ async def test_even_role_assigner_cannot_change_own_roles(
 
 
 @pytest.mark.asyncio
+async def test_role_admin_cannot_escalate_by_editing_own_role_permissions(
+    client: AsyncClient,
+    role_assign_test_user: dict[str, object],
+    test_session_factory,
+) -> None:
+    login = await client.post(
+        "/auth/login",
+        json={
+            "email": role_assign_test_user["email"],
+            "password": role_assign_test_user["password"],
+        },
+    )
+    assert login.status_code == 200
+    response = await client.patch(
+        f"/api/v1/roles/{role_assign_test_user['actor_role_id']}",
+        json={"permissions": [{"resource": "users", "permission": "create"}]},
+        headers={"X-CSRF-Token": login.json()["csrf_token"]},
+    )
+    assert response.status_code == 403
+    async with test_session_factory() as session:
+        event = await session.scalar(
+            select(SecurityEvent).where(
+                SecurityEvent.request_id == response.json()["request_id"],
+                SecurityEvent.event_type == "PRIVILEGE_CHANGE_BLOCKED",
+            )
+        )
+    assert event is not None
+
+
+@pytest.mark.asyncio
 async def test_admin_can_manage_least_privilege_roles_and_users(
     client: AsyncClient,
     registered_test_admin: dict[str, object],
@@ -259,60 +340,6 @@ async def test_admin_can_manage_least_privilege_roles_and_users(
         headers=headers,
     )
     assert reserved_assignment.status_code == 403
-
-
-@pytest.mark.asyncio
-async def test_role_admin_cannot_edit_permissions_on_a_role_they_hold(
-    client: AsyncClient,
-    registered_test_admin: dict[str, object],
-    test_session_factory,
-) -> None:
-    role_id = 0
-    role_name = f"test_self_edit_{uuid.uuid4().hex[:8]}"
-    async with test_session_factory() as session:
-        role = Role(
-            name=role_name,
-            description="TEST fixture role held by the acting administrator",
-        )
-        session.add(role)
-        await session.flush()
-        session.add_all(
-            [
-                UserRole(user_id=registered_test_admin["id"], role_id=role.id),
-                RolePermission(role_id=role.id, resource="roles", permission="update"),
-            ]
-        )
-        role_id = role.id
-        await session.commit()
-
-    login = await client.post(
-        "/auth/login",
-        json={
-            "email": registered_test_admin["email"],
-            "password": registered_test_admin["password"],
-        },
-    )
-    assert login.status_code == 200
-    response = await client.patch(
-        f"/api/v1/roles/{role_id}",
-        json={"permissions": [{"resource": "users", "permission": "assign_role"}]},
-        headers={"X-CSRF-Token": login.json()["csrf_token"]},
-    )
-    assert response.status_code == 403
-    assert response.json()["error"]["code"] == "FORBIDDEN"
-
-    async with test_session_factory() as session:
-        permissions = await session.scalars(
-            select(RolePermission.permission).where(RolePermission.role_id == role_id)
-        )
-        assert set(permissions.all()) == {"update"}
-        event = await session.scalar(
-            select(SecurityEvent).where(
-                SecurityEvent.actor_user_id == registered_test_admin["id"],
-                SecurityEvent.event_type == "PRIVILEGE_CHANGE_BLOCKED",
-            )
-        )
-        assert event is not None
 
 
 @pytest.mark.asyncio

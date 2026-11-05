@@ -25,6 +25,7 @@ class UserResponse(BaseModel):
     id: uuid.UUID
     email: EmailStr
     full_name: str | None
+    is_active: bool
     roles: list[str]
 
 

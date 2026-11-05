@@ -1,9 +1,12 @@
 """Session authentication API."""
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, Request, Response
+from redis.asyncio import Redis
 
 from app.core.dependencies import authenticated_user
-from app.core.redis_client import RedisClient, get_redis
+from app.core.redis_client import get_redis
 from app.db.session import DbSession
 from app.models.user import User
 from app.schemas.auth import ChangePasswordRequest, LoginRequest, LoginResponse, UserResponse
@@ -25,7 +28,7 @@ async def login_route(
     request: Request,
     response: Response,
     session: DbSession,
-    redis: RedisClient = Depends(get_redis),
+    redis: Annotated[Redis, Depends(get_redis)],
 ) -> LoginResponse:
     response.headers["Cache-Control"] = "no-store"
     user, csrf_token = await login(
@@ -41,8 +44,8 @@ async def logout_route(
     request: Request,
     response: Response,
     session: DbSession,
-    _user: User = Depends(authenticated_user),
-    redis: RedisClient = Depends(get_redis),
+    _user: Annotated[User, Depends(authenticated_user)],
+    redis: Annotated[Redis, Depends(get_redis)],
 ) -> Response:
     await logout(session, redis, request, response, _user)
     response.status_code = 204
@@ -50,7 +53,9 @@ async def logout_route(
 
 
 @router.get("/me", response_model=UserResponse)
-async def me_route(response: Response, user: User = Depends(authenticated_user)) -> UserResponse:
+async def me_route(
+    response: Response, user: Annotated[User, Depends(authenticated_user)]
+) -> UserResponse:
     response.headers["Cache-Control"] = "no-store"
     return UserResponse.model_validate(serialize_user(user))
 
@@ -59,8 +64,8 @@ async def me_route(response: Response, user: User = Depends(authenticated_user))
 async def csrf_route(
     request: Request,
     response: Response,
-    user: User = Depends(authenticated_user),
-    redis: RedisClient = Depends(get_redis),
+    user: Annotated[User, Depends(authenticated_user)],
+    redis: Annotated[Redis, Depends(get_redis)],
 ) -> dict[str, str]:
     response.headers["Cache-Control"] = "no-store"
     return {"csrf_token": await issue_csrf_token(redis, request, user)}
@@ -71,8 +76,8 @@ async def refresh_route(
     request: Request,
     response: Response,
     session: DbSession,
-    user: User = Depends(authenticated_user),
-    redis: RedisClient = Depends(get_redis),
+    user: Annotated[User, Depends(authenticated_user)],
+    redis: Annotated[Redis, Depends(get_redis)],
 ) -> LoginResponse:
     response.headers["Cache-Control"] = "no-store"
     csrf = await refresh_session(session, redis, request, response, user)
@@ -85,8 +90,8 @@ async def change_password_route(
     request: Request,
     response: Response,
     session: DbSession,
-    user: User = Depends(authenticated_user),
-    redis: RedisClient = Depends(get_redis),
+    user: Annotated[User, Depends(authenticated_user)],
+    redis: Annotated[Redis, Depends(get_redis)],
 ) -> Response:
     response.headers["Cache-Control"] = "no-store"
     await change_password(

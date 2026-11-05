@@ -38,6 +38,34 @@ jobs:
       - name: MyPy type check
         run: uv run mypy app/
 
+  # ---------------------------------------------------------------
+  # Supply chain: the dependency set that ships must carry no known advisory
+  # ---------------------------------------------------------------
+  backend-dependency-audit:
+    name: Backend — Dependency Vulnerability Audit
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install uv and pip-audit
+        run: pip install uv pip-audit
+
+      - name: Audit the production set straight from uv.lock
+        # Same export the Dockerfile installs, so CI audits exactly what ships.
+        # `--no-deps` avoids re-resolving: the lock already enumerates the set.
+        # Dev-only advisories are triaged in docs/dependency-vulnerabilities.md
+        # rather than silently widened into this gate.
+        run: |
+          uv export --frozen --no-dev --no-emit-project -q -o /tmp/requirements-prod.txt
+          pip-audit -r /tmp/requirements-prod.txt --no-deps --strict
+
   backend-unit-tests:
     name: Backend — Unit Tests
     runs-on: ubuntu-latest

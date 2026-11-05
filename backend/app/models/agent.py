@@ -12,8 +12,19 @@ from __future__ import annotations
 
 import uuid
 from datetime import datetime
+from typing import Any
 
-from sqlalchemy import Boolean, CheckConstraint, DateTime, ForeignKey, Index, String, Text, func
+from sqlalchemy import (
+    Boolean,
+    CheckConstraint,
+    DateTime,
+    ForeignKey,
+    Index,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -29,6 +40,7 @@ class Agent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
             "AND suspension_reason IS NOT NULL)",
             name="ck_agents_suspension_state",
         ),
+        UniqueConstraint("owner_id", "name", name="uq_agents_owner_name"),
     )
 
     name: Mapped[str] = mapped_column(String(200), nullable=False, index=True)
@@ -41,11 +53,15 @@ class Agent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=False,
         index=True,
     )
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
 
     # Authentication — raw key is NEVER stored
     api_key_hash: Mapped[str] = mapped_column(String(512), nullable=False, unique=True)
-    # Fast lookup for random 256-bit API keys; Argon2 remains the verifier.
-    # Nullable only for legacy agents whose original raw keys cannot be recovered.
     api_key_fingerprint: Mapped[str | None] = mapped_column(
         String(64), nullable=True, unique=True, index=True
     )
@@ -62,10 +78,13 @@ class Agent(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     )
 
     # ABAC metadata — flexible key-value attributes evaluated by policy engine
-    metadata_json: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False, default=dict)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, default=dict)
 
     # Relationships
     owner: Mapped[User] = relationship(foreign_keys=[owner_id], back_populates="owned_agents")
+    organization: Mapped[Organization | None] = relationship(
+        back_populates="agents", lazy="selectin"
+    )
     tool_permissions: Mapped[list[AgentToolPermission]] = relationship(
         back_populates="agent", lazy="select"
     )
@@ -102,6 +121,7 @@ class AgentToolPermission(Base):
     tool: Mapped[Tool] = relationship(back_populates="agent_permissions")
 
 
+from app.models.organization import Organization  # noqa: E402, F401
 from app.models.tool import Tool  # noqa: E402, F401
 from app.models.tool_call_event import ToolCallEvent  # noqa: E402, F401
 from app.models.user import User  # noqa: E402, F401

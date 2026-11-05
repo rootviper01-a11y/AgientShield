@@ -7,7 +7,7 @@ import io
 import json
 import uuid
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query, Response
 
@@ -37,14 +37,15 @@ router = APIRouter()
 @router.get("/audit-log/export")
 async def export_audit_route(
     session: DbSession,
-    agent_id: uuid.UUID | None = None,
-    tool_id: uuid.UUID | None = None,
-    decision: GatewayDecision | None = None,
-    date_from: datetime | None = None,
-    date_to: datetime | None = None,
-    export_format: Literal["json", "csv"] = Query(default="json", alias="format"),
-    actor: User = Depends(require_permission("audit_log", "export")),
-    redis: RedisClient = Depends(get_redis),
+    *,
+    agent_id: Annotated[uuid.UUID | None, Query()] = None,
+    tool_id: Annotated[uuid.UUID | None, Query()] = None,
+    decision: Annotated[GatewayDecision | None, Query()] = None,
+    date_from: Annotated[datetime | None, Query()] = None,
+    date_to: Annotated[datetime | None, Query()] = None,
+    export_format: Annotated[Literal["json", "csv"], Query(alias="format")] = "json",
+    actor: Annotated[User, Depends(require_permission("audit_log", "export"))],
+    redis: Annotated[RedisClient, Depends(get_redis)],
 ) -> Response:
     rate_key = f"rate:audit-export:{actor.id}"
     count = await redis.incr(rate_key)
@@ -81,14 +82,15 @@ async def export_audit_route(
 @router.get("/audit-log", response_model=ToolCallAuditPage)
 async def list_audit_route(
     session: DbSession,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=25, ge=1, le=100),
-    agent_id: uuid.UUID | None = None,
-    tool_id: uuid.UUID | None = None,
-    decision: GatewayDecision | None = None,
-    date_from: datetime | None = None,
-    date_to: datetime | None = None,
-    _actor: User = Depends(require_permission("audit_log", "read")),
+    *,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 25,
+    agent_id: Annotated[uuid.UUID | None, Query()] = None,
+    tool_id: Annotated[uuid.UUID | None, Query()] = None,
+    decision: Annotated[GatewayDecision | None, Query()] = None,
+    date_from: Annotated[datetime | None, Query()] = None,
+    date_to: Annotated[datetime | None, Query()] = None,
+    _actor: Annotated[User, Depends(require_permission("audit_log", "read"))],
 ) -> ToolCallAuditPage:
     events, total = await list_audit_page(
         session, page, page_size, agent_id, tool_id, decision, date_from, date_to
@@ -103,7 +105,7 @@ async def list_audit_route(
 async def get_audit_route(
     event_id: uuid.UUID,
     session: DbSession,
-    _actor: User = Depends(require_permission("audit_log", "read")),
+    _actor: Annotated[User, Depends(require_permission("audit_log", "read"))],
 ) -> ToolCallAuditResponse:
     event = await get_audit_event(session, event_id)
     return ToolCallAuditResponse.model_validate(event)
@@ -112,15 +114,16 @@ async def get_audit_route(
 @router.get("/security-events", response_model=SecurityEventPage)
 async def list_security_events_route(
     session: DbSession,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=25, ge=1, le=100),
-    event_type: str | None = Query(default=None, max_length=100),
-    severity: str | None = Query(default=None, pattern="^(LOW|MEDIUM|HIGH|CRITICAL)$"),
-    actor_user_id: uuid.UUID | None = None,
-    agent_id: uuid.UUID | None = None,
-    date_from: datetime | None = None,
-    date_to: datetime | None = None,
-    _actor: User = Depends(require_permission("audit_log", "read")),
+    *,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 25,
+    event_type: Annotated[str | None, Query(max_length=100)] = None,
+    severity: Annotated[str | None, Query(pattern="^(LOW|MEDIUM|HIGH|CRITICAL)$")] = None,
+    actor_user_id: Annotated[uuid.UUID | None, Query()] = None,
+    agent_id: Annotated[uuid.UUID | None, Query()] = None,
+    date_from: Annotated[datetime | None, Query()] = None,
+    date_to: Annotated[datetime | None, Query()] = None,
+    _actor: Annotated[User, Depends(require_permission("audit_log", "read"))],
 ) -> SecurityEventPage:
     events, total = await list_security_event_page(
         session,
@@ -143,7 +146,7 @@ async def list_security_events_route(
 async def get_security_event_route(
     event_id: uuid.UUID,
     session: DbSession,
-    _actor: User = Depends(require_permission("audit_log", "read")),
+    _actor: Annotated[User, Depends(require_permission("audit_log", "read"))],
 ) -> SecurityEventResponse:
     event = await get_security_event_or_404(session, event_id)
     return SecurityEventResponse.model_validate(event)

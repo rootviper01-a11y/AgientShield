@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
 from pydantic import BaseModel
+from redis.asyncio import Redis
 
 from app.core.dependencies import require_permission
-from app.core.redis_client import RedisClient, get_redis
+from app.core.redis_client import get_redis
 from app.db.session import DbSession
 from app.models.user import User
 from app.schemas.users import RoleAssignmentRequest, UserCreate, UserResponse, UserUpdate
@@ -40,7 +42,7 @@ async def create_user_route(
     body: UserCreate,
     request: Request,
     session: DbSession,
-    actor: User = Depends(require_permission("users", "create")),
+    actor: Annotated[User, Depends(require_permission("users", "create"))],
 ) -> UserResponse:
     user = await create_user(session, actor, body, request)
     await session.commit()
@@ -50,9 +52,10 @@ async def create_user_route(
 @router.get("", response_model=UserListResponse)
 async def list_users_route(
     session: DbSession,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=25, ge=1, le=100),
-    _actor: User = Depends(require_permission("users", "read")),
+    *,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 25,
+    _actor: Annotated[User, Depends(require_permission("users", "read"))],
 ) -> UserListResponse:
     users, total = await list_user_page(session, page, page_size)
     return UserListResponse(
@@ -67,8 +70,8 @@ async def update_user_route(
     body: UserUpdate,
     request: Request,
     session: DbSession,
-    actor: User = Depends(require_permission("users", "update")),
-    redis: RedisClient = Depends(get_redis),
+    actor: Annotated[User, Depends(require_permission("users", "update"))],
+    redis: Annotated[Redis, Depends(get_redis)],
 ) -> UserResponse:
     user = await update_user(session, redis, actor, user_id, body, request)
     await session.commit()
@@ -81,7 +84,7 @@ async def assign_role_route(
     body: RoleAssignmentRequest,
     request: Request,
     session: DbSession,
-    actor: User = Depends(require_permission("users", "assign_role")),
+    actor: Annotated[User, Depends(require_permission("users", "assign_role"))],
 ) -> UserResponse:
     user = await assign_role(session, actor, user_id, body.role_id, request)
     await session.commit()
@@ -94,7 +97,7 @@ async def remove_role_route(
     role_id: int,
     request: Request,
     session: DbSession,
-    actor: User = Depends(require_permission("users", "assign_role")),
+    actor: Annotated[User, Depends(require_permission("users", "assign_role"))],
 ) -> UserResponse:
     user = await remove_role(session, actor, user_id, role_id, request)
     await session.commit()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Request
 
@@ -26,10 +27,11 @@ router = APIRouter(prefix="/approvals")
 async def list_approvals_route(
     request: Request,
     session: DbSession,
-    page: int = Query(default=1, ge=1),
-    page_size: int = Query(default=25, ge=1, le=100),
-    status: ApprovalStatus | None = None,
-    _actor: User = Depends(require_permission("approvals", "read")),
+    *,
+    page: Annotated[int, Query(ge=1)] = 1,
+    page_size: Annotated[int, Query(ge=1, le=100)] = 25,
+    status: Annotated[ApprovalStatus | None, Query()] = None,
+    _actor: Annotated[User, Depends(require_permission("approvals", "read"))],
 ) -> ApprovalPage:
     approvals, total = await list_approval_page(session, page, page_size, status, request)
     return ApprovalPage(
@@ -43,7 +45,7 @@ async def get_approval_route(
     approval_id: uuid.UUID,
     request: Request,
     session: DbSession,
-    _actor: User = Depends(require_permission("approvals", "read")),
+    _actor: Annotated[User, Depends(require_permission("approvals", "read"))],
 ) -> ApprovalResponse:
     approval = await get_approval(session, approval_id)
     if approval is None:
@@ -59,7 +61,7 @@ async def approve_route(
     body: ApprovalReviewRequest,
     request: Request,
     session: DbSession,
-    actor: User = Depends(require_permission("approvals", "approve")),
+    actor: Annotated[User, Depends(require_permission("approvals", "approve"))],
 ) -> ApprovalResponse:
     approval = await review_approval(session, actor, approval_id, True, body.note, request)
     await session.commit()
@@ -72,7 +74,7 @@ async def reject_route(
     body: ApprovalReviewRequest,
     request: Request,
     session: DbSession,
-    actor: User = Depends(require_permission("approvals", "reject")),
+    actor: Annotated[User, Depends(require_permission("approvals", "reject"))],
 ) -> ApprovalResponse:
     approval = await review_approval(session, actor, approval_id, False, body.note, request)
     await session.commit()

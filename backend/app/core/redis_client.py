@@ -11,20 +11,16 @@ Design:
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
-
 import structlog
 from redis.asyncio import Redis, from_url
 
 from app.config import get_settings
 
-if TYPE_CHECKING:
-    # redis-py's runtime class is not subscriptable, but its stubs are generic.
-    type RedisClient = Redis[str]
-else:
-    RedisClient = Redis
-
 log = structlog.get_logger(__name__)
+
+# Stable name for the connection type used across dependency annotations. redis-py
+# 5.2 `Redis` is not generic, so it is safe to reference directly at runtime.
+RedisClient = Redis
 
 _redis: RedisClient | None = None
 
@@ -33,7 +29,7 @@ async def init_redis() -> None:
     """Create the Redis connection pool. Called at app startup."""
     global _redis
     settings = get_settings()
-    _redis = from_url(
+    client: RedisClient = from_url(  # type: ignore[no-untyped-call]
         str(settings.redis_url),
         encoding="utf-8",
         decode_responses=True,
@@ -42,8 +38,9 @@ async def init_redis() -> None:
         socket_timeout=3,
         health_check_interval=30,
     )
-    # Verify connectivity
-    await _redis.ping()
+    # Verify connectivity before publishing the shared client.
+    await client.ping()
+    _redis = client
     log.info("redis.initialized")
 
 
@@ -51,7 +48,7 @@ async def close_redis() -> None:
     """Close the Redis connection pool. Called at app shutdown."""
     global _redis
     if _redis is not None:
-        await _redis.aclose()  # type: ignore[attr-defined]
+        await _redis.aclose()
         log.info("redis.closed")
 
 

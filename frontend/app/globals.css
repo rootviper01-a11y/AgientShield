@@ -13,8 +13,22 @@
   }
 
   body {
-    background-color: rgb(var(--background));
+    min-height: 100vh;
+    background-color: #f6f8fb;
     color: rgb(var(--foreground));
+    text-rendering: optimizeLegibility;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  ::selection {
+    background: rgb(34 211 238 / 25%);
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
   }
 
   /* Accessible focus styles */
@@ -22,6 +36,15 @@
     outline: 2px solid #3b5bdb;
     outline-offset: 2px;
     border-radius: 2px;
+  }
+}
+
+@layer utilities {
+  .scrollbar-none {
+    scrollbar-width: none;
+  }
+  .scrollbar-none::-webkit-scrollbar {
+    display: none;
   }
 }
 

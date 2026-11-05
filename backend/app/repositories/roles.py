@@ -21,7 +21,7 @@ async def get_role_by_name(session: AsyncSession, name: str) -> Role | None:
     return result.scalar_one_or_none()
 
 
-async def list_roles(session: AsyncSession, offset: int, limit: int) -> tuple[list[Role], int]:
+async def list_roles_page(session: AsyncSession, offset: int, limit: int) -> tuple[list[Role], int]:
     total = await session.scalar(select(func.count()).select_from(Role))
     result = await session.execute(
         select(Role)

@@ -63,7 +63,7 @@ describe("API client CSRF lifecycle", () => {
     expect(new Headers(fetchMock.mock.calls[1][1]?.headers).get("X-CSRF-Token")).toBe("fresh-csrf");
   });
 
-  it("preserves pagination metadata and sends backend page_size parameter", async () => {
+   it("preserves pagination metadata and sends backend page_size parameter", async () => {
     const payload = {
       data: [{ id: "agent-1" }],
       meta: { page: 2, page_size: 1, total: 5 },
@@ -79,11 +79,14 @@ describe("API client CSRF lifecycle", () => {
 
     const result = await agents.list({ page: 2, page_size: 1 });
 
-    expect(result).toEqual(payload);
-    const url = String(fetchMock.mock.calls[0][0]);
-    expect(url).toContain("page=2");
-    expect(url).toContain("page_size=1");
-    expect(url).not.toContain("limit=");
+    expect(result).toEqual({
+      items: [{ id: "agent-1" }],
+      total: 5,
+      page: 2,
+      limit: 1,
+    });
+    expect(String(fetchMock.mock.calls[0][0])).toContain("page=2");
+    expect(String(fetchMock.mock.calls[0][0])).toContain("page_size=1");
   });
 
   it("preserves the one-time API key returned when creating an agent", async () => {

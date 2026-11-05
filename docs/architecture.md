@@ -1,10 +1,9 @@
 # AgentShield — Autonomous AI Agent Permission Firewall
 ## System Architecture & Implementation Roadmap
 
-> **Status:** Implemented foundation; remaining roadmap phases are tracked in
-> [PROJECT_CONTEXT.md](../PROJECT_CONTEXT.md)  
-> **Date:** 2026-11-02  
-> **Version:** 1.1 — MVP Architecture  
+> **Status:** Pre-implementation design review
+> **Date:** 2026-10-31
+> **Version:** 1.0 — MVP Architecture
 
 ---
 
@@ -99,8 +98,7 @@
 
 **The single most critical component.** Intercepts every tool call from registered AI agents.
 
-- Authenticates the calling agent via an opaque `ask_...` API key
-  (`Authorization: Bearer`); no JWT is issued to agents
+- Authenticates the calling agent via API key or signed JWT
 - Validates the tool-call payload schema against registered tool definitions
 - Evaluates the call against all applicable security policies (RBAC + ABAC)
 - Runs sensitive-data detectors on arguments
@@ -120,26 +118,11 @@
 
 ### 3. Auth Service (`/auth/`)
 
-- Authenticates dashboard users with email + Argon2id password verification
-- Issues **opaque, random session tokens** (not JWTs) and stores the SHA-256
-  hash of the token as a Redis key: `session:{token_hash}`
-- Sends the raw token only in the `agentshield_session` cookie
-  (`HttpOnly`, `SameSite=Strict`, `Secure` in production)
-- Returns a per-session CSRF token in the login/refresh response body; only a
-  SHA-256 digest of it is stored in Redis
-- Rotates the session token on refresh; logout, password change, and auth-version
-  changes invalidate server-side state immediately
-- Issues and rotates agent API keys (Argon2id hash + SHA-256 lookup fingerprint)
-- Loads the user and roles from PostgreSQL on every request; role membership is
-  never trusted from the cookie or frontend
+- Authenticates dashboard users with local passwords hashed using Argon2id
+- Issues opaque random session tokens in HttpOnly cookies; stores only token-hash keyed sessions in Redis
+- Rotates and revokes server-side sessions so logout and credential changes take effect immediately
+- Issues and rotates agent API keys
 - NEVER trusts authorization decisions from the frontend
-
-> **JWT clarification:** the current implementation does **not** issue or accept
-> JWTs for dashboard users or agents. Redis-backed opaque sessions were chosen
-> because they can be revoked immediately. The `python-jose` dependency remains
-> in the backend manifest for potential future integrations but is unused by the
-> authentication path. `docs/authentication.md` is the authoritative operational
-> reference.
 
 ### 4. Admin API (`/api/v1/`)
 
@@ -192,7 +175,7 @@
 ### Hard Rules
 
 1. **The frontend NEVER makes security decisions.** It may hide UI elements based on role, but every protected action is re-checked server-side.
-2. **All API calls from the frontend carry a session cookie** (HttpOnly, Secure, SameSite=Strict). JWTs are not stored in localStorage.
+2. **All API calls from the frontend carry a session cookie** (HttpOnly, Secure in production, SameSite=Strict). Session and CSRF tokens are never stored in localStorage.
 3. **The frontend never receives raw secrets** — agent API keys are shown once at creation (masked), never returned again in API responses.
 4. **Policy evaluation results shown in the UI are read from the audit log**, not computed by the frontend.
 
@@ -416,6 +399,25 @@ POST   /api/v1/approvals/{id}/approve — Approve (reviewer role required)
 POST   /api/v1/approvals/{id}/reject  — Reject with reason
 ```
 
+`PENDING → APPROVED | REJECTED | EXPIRED`, and review is single-winner: the
+reviewer's read-check-write takes a `FOR UPDATE` lock on the approval row, so a
+second concurrent reviewer gets HTTP 409 and exactly one `APPROVAL_*` audit event
+is written per request.
+
+**Withdrawal / cancellation.** There is no `POST /api/v1/approvals/{id}/cancel`.
+A request ends one of two supported ways:
+
+- a reviewer rejects it with a note — this is the operator withdrawal path and
+  keeps the reason in the audit trail;
+- `expires_at` elapses (`approval_ttl_seconds`) — the gateway then refuses the
+  bound replay with `APPROVAL_NOT_EXECUTABLE`, and any later review returns
+  HTTP 409.
+
+A dedicated `CANCELLED` status would require `ALTER TYPE ... ADD VALUE` on a
+native PostgreSQL enum: it cannot be wrapped in a reversible migration and it
+changes the persisted decision vocabulary that every consumer reads. That schema
+decision needs explicit sign-off, so the documented closure paths ship instead.
+
 ---
 
 ### Security Gateway
@@ -437,7 +439,7 @@ GET    /gateway/v1/approval/{approval_id}/status — Agent polls for approval ou
 GET    /gateway/v1/health           — Unauthenticated liveness check
 ```
 
-> **Why a dedicated `/gateway/` prefix?**  
+> **Why a dedicated `/gateway/` prefix?**
 > Gateway endpoints have different authentication (API key, not session cookie), different rate limits, different SLAs, and must remain operationally isolated from admin endpoints. Keeping them on a separate prefix makes it possible to apply different middleware stacks, separate rate-limit Redis key namespaces, and eventually move to a separate process or service without changing agent SDK URLs.
 
 ---
@@ -595,36 +597,27 @@ POST /gateway/v1/tool-call
 
 ### User Authentication (Dashboard)
 
-The real implementation is described below. It uses server-side Redis sessions,
-not JWTs.
-
 ```
 Login Flow:
   1. POST /auth/login { email, password }
-  2. Backend: rate-limit by source IP, verify password with Argon2id
-  3. On match: generate random opaque session token (32 bytes / 64 hex chars)
-  4. Store in Redis: key=session:{sha256(token)},
-       value={user_id, csrf_hash, auth_version, expires_at}
-     The raw token is never stored server-side.
-  5. Return HttpOnly + SameSite=Strict cookie (`agentshield_session`);
-     `Secure` is added when ENVIRONMENT=production
-  6. Return a CSRF token in the response body. The client keeps it in memory
-     (not localStorage) and sends it as `X-CSRF-Token`.
+  2. Backend: hash input password with argon2id, compare to stored hash
+  3. On match: generate random session token (32 bytes from secrets.token_hex)
+  4. Store session in Redis: key=session:{token_hash}, value={user_id, csrf_hash, auth_version, expires_at}
+  5. Return HttpOnly + SameSite=Strict cookie with token; set Secure in production
+  6. Also return CSRF token in response body (stored in memory, not localStorage)
 
 Subsequent Requests:
-  7. The `authenticated_user` FastAPI dependency extracts the cookie token
-  8. Hashes it with SHA-256 and looks up the Redis session
-  9. Validates expiry and auth version, then loads the user + roles from PostgreSQL
- 10. For POST/PATCH/PUT/DELETE, requires a matching `X-CSRF-Token`
- 11. Any 401 → client redirects to /login
+  7. Authentication dependency extracts cookie token
+  8. Hashes it, looks up Redis session
+  9. Validates expiry and revocation version, loads user + roles from PostgreSQL
+  10. Any 401 → client redirects to /login
+  11. POST /auth/refresh rotates the token; logout and password change revoke sessions
 
 Session Security:
-  - TTL: 8 hours for normal users, 4 hours for users holding `super_admin`
-  - Sliding expiry: authenticated activity refreshes the Redis TTL and cookie
-  - `POST /auth/refresh` rotates the session token and CSRF token
-  - Redis invalidation on logout, password change, or auth-version change
-  - CSRF token required on all mutating requests (POST/PATCH/PUT/DELETE)
-  - No JWT is issued; there is no client-readable session payload
+  - TTL: 8 hours for normal users, 4 hours for admin roles
+  - Sliding expiry: reset TTL on activity
+  - Redis invalidation on logout (not just cookie deletion)
+  - CSRF token required on all mutating requests (POST/PATCH/DELETE)
 ```
 
 ### Agent Authentication (Gateway)
@@ -655,7 +648,7 @@ Key Rotation:
 | `operator` | View agents, tools, policies; cannot modify |
 | `agent` | (Not a user role) — gateway-only identity |
 
-**RBAC enforcement happens in a dependency injected into every admin endpoint.** The dependency factory `require_permission(resource, permission)` (for example `require_permission("agents", "update")`) loads the authenticated user's `(role → role_permissions)` grants from PostgreSQL and compares the requested `(resource, permission)` pair. It raises HTTP 403 and writes an `AUTHORIZATION_DENIED` security event if the check fails — the endpoint handler code never runs. The `super_admin` role is handled as an explicit server-side bypass and is not grantable through the API.
+**RBAC enforcement happens in a dependency injected into every admin endpoint.** The function `require_permission("agents:write")` checks the loaded session's roles against a permissions matrix. It raises HTTP 403 if the check fails — the endpoint handler code never runs.
 
 ### Authorization: ABAC (Policy Engine)
 

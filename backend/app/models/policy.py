@@ -14,6 +14,7 @@ from __future__ import annotations
 import enum
 import uuid
 from datetime import datetime
+from typing import Any
 
 from sqlalchemy import (
     Boolean,
@@ -57,7 +58,16 @@ class Policy(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     priority: Mapped[int] = mapped_column(Integer, nullable=False, default=100)
 
     # ABAC conditions (null for pure RBAC policies)
-    conditions_json: Mapped[dict[str, object] | None] = mapped_column(JSONB, nullable=True)
+    conditions_json: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+
+    # Tenant boundary. NULL policies are global and only evaluate for agents
+    # whose organization is also NULL.
+    organization_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("organizations.id", ondelete="RESTRICT"),
+        nullable=True,
+        index=True,
+    )
 
     # Scope: null = apply to all
     role_id: Mapped[int | None] = mapped_column(
@@ -109,7 +119,7 @@ class PolicyVersion(UUIDPrimaryKeyMixin, Base):
         index=True,
     )
     version_number: Mapped[int] = mapped_column(Integer, nullable=False)
-    snapshot_json: Mapped[dict[str, object]] = mapped_column(JSONB, nullable=False)
+    snapshot_json: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
     created_by_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True),
         ForeignKey("users.id", ondelete="RESTRICT"),

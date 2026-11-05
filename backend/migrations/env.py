@@ -21,6 +21,7 @@ from sqlalchemy import engine_from_config, pool
 from app.db.base import Base  # noqa: F401 — registers DeclarativeBase
 from app.models.agent import Agent, AgentToolPermission  # noqa: F401
 from app.models.approval_request import ApprovalRequest  # noqa: F401
+from app.models.organization import Organization  # noqa: F401
 from app.models.policy import (
     Policy,  # noqa: F401
     PolicyVersion,  # noqa: F401

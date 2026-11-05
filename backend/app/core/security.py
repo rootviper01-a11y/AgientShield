@@ -87,7 +87,7 @@ def hash_api_key(raw_key: str) -> str:
 
 
 def fingerprint_api_key(raw_key: str) -> str:
-    """Return a deterministic lookup fingerprint for the 256-bit random key."""
+    """Create a deterministic SHA-256 fingerprint for API-key lookup."""
     return hashlib.sha256(raw_key.encode("utf-8")).hexdigest()
 
 
@@ -102,6 +102,21 @@ def verify_api_key(raw_key: str, hashed_key: str) -> bool:
         return False
     except Exception:
         return False
+
+
+_dummy_api_key_hash: str | None = None
+
+
+def dummy_api_key_hash() -> str:
+    """Return a valid Argon2 hash for constant-work failed lookups.
+
+    Used when an agent identifier does not exist so unknown-agent requests
+    take comparable time to wrong-key requests.
+    """
+    global _dummy_api_key_hash
+    if _dummy_api_key_hash is None:
+        _dummy_api_key_hash = _hasher.hash("ask_dummy_key_that_is_never_valid")
+    return _dummy_api_key_hash
 
 
 # ---------------------------------------------------------------
