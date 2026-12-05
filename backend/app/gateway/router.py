@@ -14,11 +14,13 @@ Flow:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import re
 import uuid
+from collections.abc import Awaitable
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import structlog
 from fastapi import APIRouter, Depends, Request
@@ -26,10 +28,15 @@ from fastapi.responses import JSONResponse
 from jsonschema import Draft7Validator
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from sqlalchemy import select
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.core.audit_context import audit_channel
+from app.core.audit_redaction import redact_metadata
+from app.core.client_ip import client_ip
 from app.core.errors import (
     AgentInactiveError,
     AgentShieldError,
@@ -42,6 +49,7 @@ from app.core.errors import (
     NotFoundError,
     PolicyUnavailableError,
     RateLimitError,
+    TenantSuspendedError,
     ToolNotRegisteredError,
 )
 from app.core.redis_client import get_redis
@@ -50,10 +58,10 @@ from app.gateway.auth import (
     arguments_hash,
     authenticate_agent,
     check_gateway_rate_limit,
-    client_ip,
     normalize_arguments,
     resolve_tool_for_agent,
 )
+from app.gateway.concurrency import execution_slot
 from app.gateway.execution import AdapterContext, execute_tool
 from app.gateway.security_checks import RiskAssessment, assess_risk, build_threat_event_metadata
 from app.models.agent import Agent
@@ -76,6 +84,7 @@ _TOOL_NAME_PATTERN = r"^[A-Za-z][A-Za-z0-9_.-]{0,199}$"
 _REQUEST_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 _TOOL_NAME_RE = re.compile(_TOOL_NAME_PATTERN)
 _REQUEST_ID_RE = re.compile(_REQUEST_ID_PATTERN)
+_MAX_CONTEXT_DEPTH = 32
 
 
 class ToolCallRequest(BaseModel):
@@ -90,6 +99,23 @@ class ToolCallRequest(BaseModel):
     @field_validator("context")
     @classmethod
     def context_is_bounded(cls, value: dict[str, Any]) -> dict[str, Any]:
+        # Caller context must not use dotted keys: resolve_path prefers the
+        # longest literal key at each level, so a key like "risk.score" would
+        # shadow the server-injected context.risk subtree and silently flip a
+        # DENY policy to ALLOW. Nesting is also bounded to keep evaluation cheap.
+        stack: list[tuple[Any, int]] = [(value, 0)]
+        while stack:
+            current, depth = stack.pop()
+            if depth > _MAX_CONTEXT_DEPTH:
+                raise ValueError("Context nesting is too deep.")
+            if isinstance(current, dict):
+                for key, item in current.items():
+                    if not isinstance(key, str) or "." in key:
+                        raise ValueError("Context keys must not contain dots.")
+                    stack.append((item, depth + 1))
+            elif isinstance(current, list):
+                for item in current:
+                    stack.append((item, depth + 1))
         return value
 
 
@@ -117,6 +143,34 @@ def _error(status_code: int, code: str, message: str, request_id: str | None) ->
     )
 
 
+def _invalid_params(rpc_id: Any, message: str) -> JSONResponse:
+    return JSONResponse(
+        status_code=200,
+        content={"jsonrpc": "2.0", "id": rpc_id, "error": {"code": -32602, "message": message}},
+    )
+
+
+async def _translated_gateway_error(request: Request, exc: Exception) -> JSONResponse | None:
+    """Render a gateway error with the application's own registered handler.
+
+    The MCP bridge awaits ``tool_call`` in-process, so FastAPI's exception
+    middleware never observes these errors. Delegating to the registered handler
+    keeps MCP and direct-gateway failures identical instead of maintaining a
+    second, drift-prone status-code map here.
+    """
+    if not isinstance(exc, AgentShieldError):
+        return None
+    handlers = getattr(request.app, "exception_handlers", {})
+    for cls in type(exc).__mro__:
+        handler = handlers.get(cls)
+        if handler is not None:
+            response = handler(request, exc)
+            if isinstance(response, Awaitable):
+                response = await response
+            return cast(JSONResponse, response)
+    return None
+
+
 def _success(
     *,
     request_id: str,
@@ -126,6 +180,7 @@ def _success(
     risk: RiskAssessment | None,
     approval: ApprovalRequest | None = None,
     execution: ToolExecution | None = None,
+    result: dict[str, Any] | None = None,
 ) -> JSONResponse:
     content: dict[str, Any] = {
         "request_id": request_id,
@@ -137,6 +192,8 @@ def _success(
         "risk": risk.to_dict() if risk else {"score": 0.0, "signals": {}},
         "approval": _approval_payload(approval) if approval else None,
         "execution": _execution_payload(execution) if execution else None,
+        # Adapter output for the authorized caller only; never persisted or logged.
+        "result": result,
     }
     return JSONResponse(status_code=200, content=content)
 
@@ -173,7 +230,7 @@ async def _authenticate(request: Request, session: AsyncSession) -> Agent:
         # failed authentication is untrusted, and dereferencing it would both
         # mis-attribute the failure and let a bogus id break audit persistence.
         verified_agent_id: uuid.UUID | None = None
-        if isinstance(exc, AgentInactiveError | AgentSuspendedError):
+        if isinstance(exc, AgentInactiveError | AgentSuspendedError | TenantSuspendedError):
             raw_id = request.headers.get("X-Agent-ID")
             try:
                 verified_agent_id = uuid.UUID(raw_id) if raw_id else None
@@ -240,7 +297,7 @@ async def _record_decision(
         if evaluation
         else None,
         risk_score=risk.score,
-        risk_signals_json=risk.to_dict(),
+        risk_signals_json=redact_metadata(risk.to_dict()),
         arguments_hash=arguments_digest,
         request_id=request_id,
         caller_ip=source_ip,
@@ -328,6 +385,48 @@ async def _deny(
     return _error(status_code, "POLICY_DENIED", reason, request_id)
 
 
+async def _deny_dependency_unavailable(
+    session: AsyncSession,
+    *,
+    agent: Agent,
+    stage: str,
+    request_id: str | None,
+    source_ip: str | None,
+) -> JSONResponse:
+    """Deny and leave an audit trail when an authorization dependency is down.
+
+    Rate limiting lives in Redis and tool resolution lives in PostgreSQL, so an
+    outage previously surfaced as an unhandled 500 with no ``security_events``
+    row: the call still failed closed, but the denial was invisible to audit.
+    The audit write itself needs the database, so it stays best-effort.
+    """
+    # Rollback expires loaded ORM instances, and reading an expired attribute
+    # would issue synchronous IO outside the greenlet context.
+    agent_id = agent.id
+    try:
+        await session.rollback()
+        await append_security_event(
+            session,
+            event_type="GATEWAY_DEPENDENCY_UNAVAILABLE",
+            severity="HIGH",
+            metadata_json={"stage": stage},
+            agent_id=agent_id,
+            request_id=request_id,
+            source_ip=source_ip,
+        )
+        await session.commit()
+    except Exception:
+        logger.exception("gateway.dependency_audit_failed", stage=stage)
+        with contextlib.suppress(Exception):
+            await session.rollback()
+    return _error(
+        503,
+        "DEPENDENCY_UNAVAILABLE",
+        "Authorization dependencies are unavailable; the request was denied.",
+        request_id,
+    )
+
+
 async def _execute_allowed(
     session: AsyncSession,
     *,
@@ -336,7 +435,7 @@ async def _execute_allowed(
     arguments: dict[str, Any],
     event: ToolCallEvent,
     request_id: str,
-) -> ToolExecution:
+) -> tuple[ToolExecution, dict[str, Any] | None]:
     execution = ToolExecution(
         tool_call_event_id=event.id,
         authorized_decision=GatewayDecision.ALLOW,
@@ -377,7 +476,7 @@ async def _execute_allowed(
             request_id=request_id,
         )
     await session.commit()
-    return execution
+    return execution, outcome.result
 
 
 async def _require_approval(
@@ -489,7 +588,9 @@ async def tool_call(
     agent = await _authenticate(request, session)
 
     try:
-        await check_gateway_rate_limit(redis, agent.id, source_ip)
+        await check_gateway_rate_limit(
+            redis, agent.id, source_ip, organization_id=agent.organization_id
+        )
     except RateLimitError:
         await append_security_event(
             session,
@@ -502,6 +603,15 @@ async def tool_call(
         )
         await session.commit()
         raise
+    except RedisError:
+        logger.exception("gateway.rate_limit_store_unavailable")
+        return await _deny_dependency_unavailable(
+            session,
+            agent=agent,
+            stage="rate_limit",
+            request_id=getattr(request.state, "request_id", None),
+            source_ip=source_ip,
+        )
 
     raw_body = await request.body()
     if len(raw_body) > settings.max_request_body_bytes:
@@ -572,6 +682,15 @@ async def tool_call(
             request_id=request_id,
             source_ip=source_ip,
             status_code=403,
+        )
+    except SQLAlchemyError:
+        logger.exception("gateway.tool_resolution_unavailable")
+        return await _deny_dependency_unavailable(
+            session,
+            agent=agent,
+            stage="tool_resolution",
+            request_id=request_id,
+            source_ip=source_ip,
         )
 
     schema_errors = _validate_arguments(tool, arguments)
@@ -736,18 +855,25 @@ async def tool_call(
             request_id=request_id,
             source_ip=source_ip,
         )
-        approval.consumed_at = _now()
-        approval.execution_tool_call_event_id = event.id
-        await session.flush()
-        await session.commit()
-        execution = await _execute_allowed(
-            session,
+        async with execution_slot(
+            redis,
             agent=agent,
-            tool=tool,
-            arguments=arguments,
-            event=event,
+            session=session,
             request_id=request_id,
-        )
+            source_ip=source_ip,
+        ):
+            approval.consumed_at = _now()
+            approval.execution_tool_call_event_id = event.id
+            await session.flush()
+            await session.commit()
+            execution, result_body = await _execute_allowed(
+                session,
+                agent=agent,
+                tool=tool,
+                arguments=arguments,
+                event=event,
+                request_id=request_id,
+            )
         return _success(
             request_id=request_id,
             decision="ALLOW",
@@ -756,6 +882,7 @@ async def tool_call(
             risk=risk,
             approval=approval,
             execution=execution,
+            result=result_body,
         )
 
     # Risk escalation can only make a decision stricter. `escalate` is the same
@@ -833,14 +960,21 @@ async def tool_call(
         source_ip=source_ip,
     )
     await session.commit()
-    execution = await _execute_allowed(
-        session,
+    async with execution_slot(
+        redis,
         agent=agent,
-        tool=tool,
-        arguments=arguments,
-        event=event,
+        session=session,
         request_id=request_id,
-    )
+        source_ip=source_ip,
+    ):
+        execution, result_body = await _execute_allowed(
+            session,
+            agent=agent,
+            tool=tool,
+            arguments=arguments,
+            event=event,
+            request_id=request_id,
+        )
     return _success(
         request_id=request_id,
         decision="ALLOW",
@@ -848,6 +982,7 @@ async def tool_call(
         evaluation=evaluation,
         risk=risk,
         execution=execution,
+        result=result_body,
     )
 
 
@@ -860,10 +995,22 @@ async def approval_status(
 ) -> JSONResponse:
     """Agent-authenticated approval status polling."""
     agent = await _authenticate(request, session)
+    source_ip = client_ip(request)
     try:
-        await check_gateway_rate_limit(redis, agent.id, client_ip(request))
+        await check_gateway_rate_limit(
+            redis, agent.id, source_ip, organization_id=agent.organization_id
+        )
     except RateLimitError:
         raise
+    except RedisError:
+        logger.exception("gateway.approval_poll_rate_limit_store_unavailable")
+        return await _deny_dependency_unavailable(
+            session,
+            agent=agent,
+            stage="approval_poll",
+            request_id=getattr(request.state, "request_id", None),
+            source_ip=source_ip,
+        )
     approval = await session.scalar(
         select(ApprovalRequest).where(
             ApprovalRequest.id == approval_id,
@@ -940,7 +1087,8 @@ async def mcp_rpc(
         )
 
     rpc_id = payload.get("id")
-    if rpc_id is not None and not isinstance(rpc_id, str | int):
+    # bool is a subclass of int, but JSON-RPC 2.0 allows only String, Number or Null.
+    if rpc_id is not None and (isinstance(rpc_id, bool) or not isinstance(rpc_id, str | int)):
         return JSONResponse(
             status_code=200,
             content={
@@ -965,12 +1113,11 @@ async def mcp_rpc(
         )
 
     params = payload.get("params")
-    if not isinstance(params, dict):
+    if params is not None and not isinstance(params, dict):
+        return _invalid_params(rpc_id, "Invalid params: params must be a JSON object")
+    if params is None:
         params = {}
     tool_name = params.get("name")
-    arguments = params.get("arguments", {})
-    if not isinstance(arguments, dict):
-        arguments = {}
     if not isinstance(tool_name, str) or not _TOOL_NAME_RE.match(tool_name):
         return JSONResponse(
             status_code=200,
@@ -980,6 +1127,17 @@ async def mcp_rpc(
                 "error": {"code": -32602, "message": "Invalid params: valid tool name is required"},
             },
         )
+    # Malformed objects are rejected, never coerced to ``{}``. The direct gateway
+    # answers the same payload with 422; silently emptying it here would execute
+    # the adapter with arguments the caller never sent, and would erase the facts
+    # that context-conditional DENY policies match on (a missing path never
+    # matches), turning a DENY into an ALLOW.
+    arguments = params.get("arguments", {})
+    if not isinstance(arguments, dict):
+        return _invalid_params(rpc_id, "Invalid params: arguments must be a JSON object")
+    context = params.get("context", {})
+    if not isinstance(context, dict):
+        return _invalid_params(rpc_id, "Invalid params: context must be a JSON object")
     argument_bytes = len(json.dumps(arguments, default=str).encode("utf-8"))
     if argument_bytes > settings.gateway_max_tool_arguments_bytes:
         return JSONResponse(
@@ -1011,11 +1169,20 @@ async def mcp_rpc(
         # rather than letting a caller shape audit correlation.
         request_id = rpc_id
     approval_id = params.get("approval_id")
+    if approval_id is not None:
+        # Validated here so a malformed identifier is an invalid-params error rather
+        # than a gateway 422 surfacing as a JSON-RPC server error.
+        if not isinstance(approval_id, str):
+            return _invalid_params(rpc_id, "Invalid params: approval_id must be a UUID string")
+        try:
+            uuid.UUID(approval_id)
+        except ValueError:
+            return _invalid_params(rpc_id, "Invalid params: approval_id must be a UUID string")
 
     gateway_body = {
         "tool_name": tool_name,
         "arguments": arguments,
-        "context": params.get("context", {}) if isinstance(params.get("context"), dict) else {},
+        "context": context,
         "request_id": request_id,
         "approval_id": approval_id,
     }
@@ -1038,9 +1205,13 @@ async def mcp_rpc(
         "query_string": b"",
         "root_path": "",
         "headers": forwarded_headers,
-        "client": (request.client.host, request.client.port)
-        if request.client
-        else ("127.0.0.1", 12345),
+        # Normally set by Starlette.__call__; the bridge builds the scope by hand, so
+        # without it gateway errors cannot reach the app's registered handlers.
+        "app": request.app,
+        # Carry the real socket peer through unchanged: proxy trust is decided from
+        # this value, so fabricating one here could make an untrusted caller look
+        # like a configured trusted proxy.
+        "client": (request.client.host, request.client.port) if request.client else None,
         "server": (request.url.hostname or "127.0.0.1", request.url.port or 80),
     }
 
@@ -1052,33 +1223,48 @@ async def mcp_rpc(
     # occur inside the translated gateway call are still auditable.
     inner_request.state.request_id = getattr(request.state, "request_id", None)
     try:
-        result = await asyncio.wait_for(
-            tool_call(inner_request, session, redis),
-            timeout=settings.gateway_execution_timeout_seconds + 5,
-        )
-    except Exception:
-        # The traceback stays server-side; the JSON-RPC error below is deliberately
-        # generic. Without this an audit-write or policy regression on the MCP path
-        # would be invisible in the logs.
-        logger.exception("mcp.gateway_error")
-        return JSONResponse(
-            status_code=200,
-            content={
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "error": {"code": -32000, "message": "Gateway enforcement failed closed"},
-            },
-        )
+        with audit_channel("mcp"):
+            result = await asyncio.wait_for(
+                tool_call(inner_request, session, redis),
+                timeout=settings.gateway_execution_timeout_seconds + 5,
+            )
+    except Exception as exc:
+        translated = await _translated_gateway_error(inner_request, exc)
+        if translated is not None:
+            result = translated
+        else:
+            # The traceback stays server-side; the JSON-RPC error below is deliberately
+            # generic. Without this an audit-write or policy regression on the MCP path
+            # would be invisible in the logs.
+            logger.exception("mcp.gateway_error")
+            return JSONResponse(
+                status_code=200,
+                content={
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "error": {"code": -32000, "message": "Gateway enforcement failed closed"},
+                },
+            )
 
     try:
         data = json.loads(bytes(result.body).decode("utf-8"))
     except Exception:
         data = {"error": {"code": "INVALID_RESPONSE", "message": "Invalid gateway response"}}
 
+    # The MCP caller is the model: adapter output must never flow back to it. The
+    # direct /tool-call API may return `result` to an authorized backend caller, but
+    # the bridge strips it here so tool output cannot reach the LLM (STEP 4 TASK 12).
+    if isinstance(data, dict):
+        data.pop("result", None)
+
     if result.status_code >= 400:
         error = data.get("error", {}) if isinstance(data, dict) else {}
+        # Authentication, throttling and dependency outages are transport-level
+        # failures: keep their HTTP meaning so clients and monitoring can react.
+        # Authorization decisions stay inside the JSON-RPC envelope at HTTP 200.
+        transport_status = result.status_code if result.status_code in {401, 429, 503} else 200
         return JSONResponse(
-            status_code=200,
+            status_code=transport_status,
             content={
                 "jsonrpc": "2.0",
                 "id": rpc_id,

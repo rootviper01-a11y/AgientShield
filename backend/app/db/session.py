@@ -11,6 +11,7 @@ Design:
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Annotated
 
 import structlog
@@ -94,3 +95,22 @@ async def get_session() -> AsyncIterator[AsyncSession]:
 
 # Type alias for cleaner dependency injection in endpoint signatures
 DbSession = Annotated[AsyncSession, Depends(get_session)]
+
+
+@asynccontextmanager
+async def session_scope() -> AsyncIterator[AsyncSession]:
+    """Standalone unit-of-work session for code outside request DI (tool adapters).
+
+    Commits on success and rolls back on exception. Adapters use this to resolve
+    installation/credential rows and append audit events on their own connection,
+    independent of the gateway's request-scoped session.
+    """
+    if _session_factory is None:
+        raise RuntimeError("Database not initialised. Was init_db() called?")
+    async with _session_factory() as session:
+        try:
+            yield session
+            await session.commit()
+        except Exception:
+            await session.rollback()
+            raise

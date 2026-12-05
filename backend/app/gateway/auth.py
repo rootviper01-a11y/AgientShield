@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import ipaddress
 import json
 import uuid
 from typing import Any
@@ -21,10 +20,12 @@ from app.core.errors import (
     AuthenticationError,
     InvalidArgumentsError,
     RateLimitError,
+    TenantSuspendedError,
     ToolNotRegisteredError,
 )
 from app.core.security import dummy_api_key_hash, verify_api_key
 from app.models.agent import Agent, AgentToolPermission
+from app.models.organization import Organization, OrganizationStatus
 from app.models.tool import Tool
 
 
@@ -36,22 +37,6 @@ class GatewayAuthenticationError(AuthenticationError):
 def arguments_hash(arguments: dict[str, Any]) -> str:
     serialized = json.dumps(arguments, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
-
-
-def client_ip(request: Request) -> str | None:
-    forwarded = request.headers.get("x-forwarded-for")
-    if forwarded:
-        first = forwarded.split(",")[0].strip()
-        try:
-            return ipaddress.ip_address(first).compressed
-        except ValueError:
-            return first[:45]
-    if request.client and request.client.host:
-        try:
-            return ipaddress.ip_address(request.client.host).compressed
-        except ValueError:
-            return request.client.host[:45]
-    return None
 
 
 async def authenticate_agent(session: AsyncSession, request: Request) -> Agent:
@@ -77,10 +62,24 @@ async def authenticate_agent(session: AsyncSession, request: Request) -> Agent:
         raise AgentInactiveError()
     if agent.is_suspended:
         raise AgentSuspendedError()
+    # Tenant lifecycle is resolved from the agent's own organization in the
+    # database, never from a client header. A suspended tenant fails closed for
+    # every tool call on both the direct gateway and the MCP bridge.
+    if agent.organization_id is not None:
+        org_status = await session.scalar(
+            select(Organization.status).where(Organization.id == agent.organization_id)
+        )
+        if org_status == OrganizationStatus.SUSPENDED:
+            raise TenantSuspendedError()
     return agent
 
 
-async def check_gateway_rate_limit(redis: Redis, agent_id: uuid.UUID, ip: str | None) -> None:
+async def check_gateway_rate_limit(
+    redis: Redis,
+    agent_id: uuid.UUID,
+    ip: str | None,
+    organization_id: uuid.UUID | None = None,
+) -> None:
     settings = get_settings()
     key = f"rate:gateway:agent:{agent_id}"
     attempts = await redis.incr(key)
@@ -94,6 +93,13 @@ async def check_gateway_rate_limit(redis: Redis, agent_id: uuid.UUID, ip: str | 
         if ip_attempts == 1:
             await redis.expire(ip_key, 60)
         if ip_attempts > settings.rate_limit_gateway_per_minute * 2:
+            raise RateLimitError()
+    if organization_id is not None:
+        org_key = f"rate:gateway:org:{organization_id}"
+        org_attempts = await redis.incr(org_key)
+        if org_attempts == 1:
+            await redis.expire(org_key, 60)
+        if org_attempts > settings.rate_limit_gateway_tenant_per_minute:
             raise RateLimitError()
 
 

@@ -7,6 +7,7 @@ from collections.abc import Sequence
 from fastapi import Request
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.client_ip import client_ip
 from app.core.errors import AuthorizationError, ConflictError, NotFoundError
 from app.models.user import Role, RolePermission, User
 from app.repositories.roles import get_role, get_role_by_name, list_roles_page
@@ -43,7 +44,7 @@ async def create_role(
         metadata_json={"role_id": role.id, "role_name": role.name},
         actor_user_id=actor.id,
         request_id=getattr(request.state, "request_id", None),
-        source_ip=request.client.host if request.client else None,
+        source_ip=client_ip(request),
     )
     return role
 
@@ -73,7 +74,7 @@ async def update_role(
             metadata_json={"reason": reason, "role_id": role.id},
             actor_user_id=actor.id,
             request_id=getattr(request.state, "request_id", None),
-            source_ip=request.client.host if request.client else None,
+            source_ip=client_ip(request),
         )
         await session.commit()
         raise AuthorizationError()
@@ -107,7 +108,7 @@ async def update_role(
         },
         actor_user_id=actor.id,
         request_id=getattr(request.state, "request_id", None),
-        source_ip=request.client.host if request.client else None,
+        source_ip=client_ip(request),
     )
     await session.flush()
     return role

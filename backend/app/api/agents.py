@@ -9,6 +9,7 @@ import anyio
 from fastapi import APIRouter, Depends, Query, Request, Response
 from pydantic import BaseModel
 
+from app.core.client_ip import client_ip
 from app.core.dependencies import require_permission
 from app.core.errors import NotFoundError
 from app.core.security import fingerprint_api_key, generate_api_key
@@ -154,7 +155,7 @@ async def rotate_key_route(
         actor_user_id=user.id,
         agent_id=agent.id,
         request_id=getattr(request.state, "request_id", None),
-        source_ip=request.client.host if request.client else None,
+        source_ip=client_ip(request),
     )
     await session.commit()
     return ApiKeyResponse(data=serialize(agent), api_key=new_key)

@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from sqlalchemy import delete, or_, select
 from sqlalchemy.exc import IntegrityError
 
+from app.core.client_ip import client_ip
 from app.core.dependencies import require_permission
 from app.core.errors import ConflictError, NotFoundError
 from app.db.session import DbSession
@@ -52,6 +53,8 @@ class ToolUpdate(BaseModel):
 
 
 class AssociateTools(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     tool_ids: list[uuid.UUID] = Field(max_length=100)
 
     @field_validator("tool_ids")
@@ -102,7 +105,7 @@ async def register_tool(
         metadata_json={"tool_name": tool.name, "initially_available": True, "execution_grants": 0},
         actor_user_id=user.id,
         request_id=getattr(request.state, "request_id", None),
-        source_ip=request.client.host if request.client else None,
+        source_ip=client_ip(request),
     )
     await session.commit()
     return _tool_data(tool, can_update=True)
@@ -143,7 +146,7 @@ async def update_tool(
         metadata_json={"tool_name": tool.name, "changed_fields": sorted(values)},
         actor_user_id=user.id,
         request_id=getattr(request.state, "request_id", None),
-        source_ip=request.client.host if request.client else None,
+        source_ip=client_ip(request),
     )
     await session.commit()
     return _tool_data(tool, can_update=True)
@@ -232,7 +235,7 @@ async def set_agent_tools(
         actor_user_id=user.id,
         agent_id=agent.id,
         request_id=getattr(request.state, "request_id", None),
-        source_ip=request.client.host if request.client else None,
+        source_ip=client_ip(request),
     )
     await session.commit()
     return {"data": body.tool_ids}

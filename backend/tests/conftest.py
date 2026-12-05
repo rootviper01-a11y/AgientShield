@@ -52,6 +52,7 @@ os.environ.setdefault("ENVIRONMENT", "development")
 from app.core.security import hash_password  # noqa: E402
 from app.models.agent import Agent, AgentToolPermission  # noqa: E402, F401
 from app.models.approval_request import ApprovalRequest  # noqa: E402, F401
+from app.models.github import GithubInstallation, GithubRepository  # noqa: E402, F401
 from app.models.policy import Policy  # noqa: E402, F401
 from app.models.security_event import SecurityEvent  # noqa: E402, F401
 from app.models.tool import Tool  # noqa: E402, F401
@@ -72,6 +73,8 @@ _TRUNCATABLE_TABLES = (
     "tool_executions",
     "tool_call_events",
     "security_events",
+    "github_repositories",
+    "github_installations",
     "policy_versions",
     "policies",
     "agent_tool_permissions",
@@ -81,6 +84,7 @@ _TRUNCATABLE_TABLES = (
     "user_roles",
     "organizations",
     "roles",
+    "mfa_recovery_codes",
     "users",
 )
 
@@ -101,6 +105,10 @@ async def require_migrated_test_database() -> AsyncIterator[None]:
         "0004_organizations",
         "0005_gateway_enforcement",
         "d8fc72023ac6",
+        "0006_mfa_and_ownership",
+        "0007_github_integration",
+        "0008_tenant_lifecycle",
+        "0009_github_identity",
     }:
         raise RuntimeError(
             "Disposable test database is not at the expected migration revision; "
@@ -145,6 +153,20 @@ async def isolate_test_data(test_database_available: bool) -> AsyncIterator[None
     yield
 
 
+@pytest.fixture(scope="function", autouse=True)
+def isolate_adapter_calls() -> None:
+    """Reset the shared recording adapter's invocation log before every test.
+
+    ``tests.recording_adapter`` keeps one process-global log and most gateway tests
+    assert it is empty. Without a reset those assertions depend on which test ran
+    last, so a file that legitimately executes an adapter fails an unrelated later
+    test purely through collection order.
+    """
+    from tests.recording_adapter import clear_calls
+
+    clear_calls()
+
+
 @pytest_asyncio.fixture()
 async def db_session(require_migrated_test_database: None) -> AsyncIterator[AsyncSession]:
     """
@@ -180,6 +202,14 @@ async def client(require_migrated_test_database: None) -> AsyncIterator[AsyncCli
         # otherwise leak between tests (and between local runs) for the
         # remainder of their 60 second window.
         async for key in redis.scan_iter(match="rate:gateway:*"):
+            await redis.delete(key)
+        # Concurrency slots are released in a finally block, but clear any
+        # residue so a prior test's interrupted execution cannot hold a slot.
+        async for key in redis.scan_iter(match="gateway:concurrent:*"):
+            await redis.delete(key)
+        # Lockout counters live for their full window; clear them so one
+        # test's failed logins cannot lock another test's principal.
+        async for key in redis.scan_iter(match="authfail:*"):
             await redis.delete(key)
         yield ac
 

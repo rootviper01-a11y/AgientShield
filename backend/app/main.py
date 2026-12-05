@@ -29,6 +29,7 @@ from starlette.responses import Response
 
 from app.config import get_settings
 from app.core.errors import AgentShieldError
+from app.core.middleware import RequestBodyLimitMiddleware
 from app.core.redis_client import close_redis, get_redis, init_redis
 from app.db.session import check_db, close_db, init_db
 
@@ -108,10 +109,19 @@ def create_app() -> FastAPI:
     from app.api.router import router as api_router
     from app.auth.router import router as auth_router
     from app.gateway.router import router as gateway_router
+    from app.integrations.github.adapters import register_github_adapters
+    from app.integrations.github.router import webhook_router as github_webhook_router
+
+    # Register GitHub tools as gateway adapters. They execute only through the
+    # central gateway's single path; registration grants no execution rights.
+    register_github_adapters()
 
     app.include_router(auth_router, prefix="/auth", tags=["Authentication"])
     app.include_router(api_router, prefix="/api/v1", tags=["Admin API"])
     app.include_router(gateway_router, prefix="/gateway/v1", tags=["Security Gateway"])
+    # Public, HMAC-verified GitHub webhook receiver (no session auth; signature
+    # is the trust boundary). Mounted outside the admin API.
+    app.include_router(github_webhook_router, prefix="/webhooks/github", tags=["GitHub Webhooks"])
 
     # -----------------------------------------------------------
     # Health endpoint (no auth required)
@@ -160,6 +170,10 @@ def create_app() -> FastAPI:
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
         return response
+
+    # Added last so it wraps everything else: a streamed body with no Content-Length
+    # must be capped before any route buffers it, including the MCP JSON-RPC parser.
+    app.add_middleware(RequestBodyLimitMiddleware, max_body_bytes=settings.max_request_body_bytes)
 
     # -----------------------------------------------------------
     # Global exception handlers
