@@ -274,7 +274,9 @@ async def attach_installation(
     verifies the initiating GitHub user's ownership/authority first and passes the
     verified identity plus pre-fetched trusted metadata. Called without those, the row
     is recorded as **unverified** (``ownership_verified_at`` NULL) and the gateway
-    refuses to execute through it.
+    refuses to execute through it. A same-tenant ACTIVE legacy row re-run through the
+    verified callback is stamped verified in place (the documented re-verification
+    path); it is never re-bound.
     """
     settings = get_settings()
     if not settings.github_enabled:
@@ -295,6 +297,33 @@ async def attach_installation(
             user_org is not None or existing.created_by_id == user_pk
         )
         if same_tenant and existing.status == GithubInstallationStatus.ACTIVE:
+            # Re-verification of a legacy (unverified) installation: the caller has
+            # just completed the full ownership chain, so stamp the verified identity
+            # onto the existing row. Never re-bind, never touch an already-verified
+            # row, and never stamp without verified evidence.
+            if (
+                existing.ownership_verified_at is None
+                and verified_github_user_id is not None
+                and ownership_verified_at is not None
+                and verification_method is not None
+            ):
+                existing.github_user_id = verified_github_user_id
+                existing.ownership_verified_at = ownership_verified_at
+                existing.verification_method = verification_method
+                await append_security_event(
+                    session,
+                    event_type="GITHUB_INSTALLATION_OWNERSHIP_VERIFIED",
+                    severity="HIGH",
+                    metadata_json={
+                        "installation_id": installation_id,
+                        "account_login": existing.account_login,
+                        "verification_method": verification_method,
+                    },
+                    actor_user_id=user_pk,
+                    request_id=request_id,
+                    source_ip=source_ip,
+                )
+                await session.commit()
             return existing
         raise ConflictError("This GitHub installation is already connected.")
 

@@ -327,7 +327,6 @@ async def test_missing_client_credentials_disables_binding(
 
 
 async def test_invalid_state_is_rejected(client: AsyncClient, test_session_factory: Any) -> None:
-    info = await _org_user(test_session_factory)
     response = await _callback(client, 783004, "never-minted-state")
     assert response.status_code == 403, response.text
     assert await _row(test_session_factory, 783004) is None
@@ -497,9 +496,7 @@ async def test_revoked_user_authorization_is_rejected(
 # ---------------------------------------------------------------
 # Security invariants
 # ---------------------------------------------------------------
-async def test_no_token_leakage_on_success(
-    client: AsyncClient, test_session_factory: Any
-) -> None:
+async def test_no_token_leakage_on_success(client: AsyncClient, test_session_factory: Any) -> None:
     info = await _org_user(test_session_factory)
     state = await _mint_state(test_session_factory, info["id"])
     response = await _callback(client, 785001, state)
@@ -531,3 +528,112 @@ async def test_no_binding_after_failed_verification(
     assert await _row(test_session_factory, 785002) is None
     assert await _connected_events(test_session_factory, 785002) == []
     _assert_no_secret_leak(response)
+
+
+# ---------------------------------------------------------------
+# Legacy installation re-verification (documented reconnect path)
+# ---------------------------------------------------------------
+async def _ownership_verified_events(factory: Any, installation_id: int) -> list[SecurityEvent]:
+    async with factory() as session:
+        rows = (
+            await session.scalars(
+                select(SecurityEvent).where(
+                    SecurityEvent.event_type == "GITHUB_INSTALLATION_OWNERSHIP_VERIFIED"
+                )
+            )
+        ).all()
+    return [row for row in rows if row.metadata_json.get("installation_id") == installation_id]
+
+
+async def test_legacy_unverified_installation_is_reverified_in_place(
+    client: AsyncClient, test_session_factory: Any
+) -> None:
+    info = await _org_user(test_session_factory)
+    pk = await _bound_installation(
+        test_session_factory,
+        info["org_id"],
+        info["id"],
+        installation_id=786001,
+        ownership_verified=False,
+    )
+    state = await _mint_state(test_session_factory, info["id"])
+    response = await _callback(client, 786001, state)
+    assert response.status_code == 303, response.text
+    row = await _row(test_session_factory, 786001)
+    assert row is not None
+    assert row.id == pk, "re-verification must stamp the existing row, never re-bind"
+    assert row.organization_id == info["org_id"]
+    assert row.ownership_verified_at is not None
+    assert row.github_user_id == 8888
+    assert row.verification_method == "organization_admin"
+    assert len(await _ownership_verified_events(test_session_factory, 786001)) == 1
+    _assert_no_secret_leak(response)
+
+
+async def test_failed_reverification_leaves_legacy_row_unverified(
+    client: AsyncClient, test_session_factory: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    install_mock_github_client(
+        monkeypatch,
+        org_membership={
+            "role": "member",
+            "state": "active",
+            "organization": {"id": 4242, "login": "test-org"},
+        },
+    )
+    info = await _org_user(test_session_factory)
+    pk = await _bound_installation(
+        test_session_factory,
+        info["org_id"],
+        info["id"],
+        installation_id=786002,
+        ownership_verified=False,
+    )
+    state = await _mint_state(test_session_factory, info["id"])
+    response = await _callback(client, 786002, state)
+    assert response.status_code == 403, response.text
+    row = await _row(test_session_factory, 786002)
+    assert row is not None and row.id == pk
+    assert row.ownership_verified_at is None
+    assert row.github_user_id is None
+    assert await _ownership_verified_events(test_session_factory, 786002) == []
+
+
+async def test_reverification_does_not_overwrite_verified_identity(
+    client: AsyncClient, test_session_factory: Any
+) -> None:
+    info = await _org_user(test_session_factory)
+    pk = await _bound_installation(
+        test_session_factory, info["org_id"], info["id"], installation_id=786003
+    )
+    original = await _row(test_session_factory, 786003)
+    assert original is not None and original.ownership_verified_at is not None
+    state = await _mint_state(test_session_factory, info["id"])
+    response = await _callback(client, 786003, state)
+    assert response.status_code == 303, response.text
+    row = await _row(test_session_factory, 786003)
+    assert row is not None and row.id == pk
+    assert row.ownership_verified_at == original.ownership_verified_at
+    assert await _ownership_verified_events(test_session_factory, 786003) == []
+
+
+async def test_cross_tenant_reverification_is_rejected(
+    client: AsyncClient, test_session_factory: Any
+) -> None:
+    alpha = await _org_user(test_session_factory)
+    beta = await _org_user(test_session_factory)
+    pk = await _bound_installation(
+        test_session_factory,
+        alpha["org_id"],
+        alpha["id"],
+        installation_id=786004,
+        ownership_verified=False,
+    )
+    state = await _mint_state(test_session_factory, beta["id"])
+    response = await _callback(client, 786004, state)
+    assert response.status_code == 409, response.text
+    row = await _row(test_session_factory, 786004)
+    assert row is not None and row.id == pk
+    assert row.organization_id == alpha["org_id"]
+    assert row.ownership_verified_at is None
+    assert await _ownership_verified_events(test_session_factory, 786004) == []

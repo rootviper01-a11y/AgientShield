@@ -90,7 +90,9 @@ authorization.
   API base. The authorization code is exchanged **exactly once** and **never retried**; the
   user token is used only to verify ownership and is **discarded immediately** — never
   persisted, cached, returned to the frontend, or written to logs/audit. The Client Secret
-  stays server-side and is never exposed to the frontend.
+  stays server-side and is never exposed to the frontend. The uvicorn access log also
+  **redacts the `code` and `state` query parameters** on every request target, so the
+  callback URL's single-use credentials never reach the logs (`app/main.py`).
 
 ---
 
@@ -452,7 +454,8 @@ covered without a live App.
 | `tests/unit/test_github_webhooks.py` | Constant-time HMAC; payload parsing; injection text inert; per-IP rate limit (allow/exceed/outage); single-use delivery claim + dedupe outage fail-closed |
 | `tests/security/test_github_gateway.py` | **Execution-count invariants** (authorized=1; denied/approval/expired/modified/cross-tenant/ungranted/inactive/**unverified-legacy**/suspended=0); untrusted content; no credential leakage |
 | `tests/security/test_step7_1_github_ownership.py` | C-V2: callback is the sole binding path; forged/expired/replayed/tenant-mismatch state rejected; wrong-App metadata rejected; cross-tenant + concurrent claims resolve to one tenant |
-| `tests/security/test_step7_2_github_identity.py` | **Ownership verification chain:** personal owner binds / different user / account-id mismatch; org active-admin binds / regular member / pending admin / non-member / org-id mismatch / missing `Members: read`; OAuth missing/invalid/expired code + exchange-once, missing client credentials, invalid/replayed/tenant-mismatch/inactive-user state; installation absent from `/user/installations`, wrong app_id, cross-tenant, already-bound, concurrent claims, identity-API failure, revoked authorization; no token leakage + no binding after failed verification |
+| `tests/security/test_step7_2_github_identity.py` | **Ownership verification chain:** personal owner binds / different user / account-id mismatch; org active-admin binds / regular member / pending admin / non-member / org-id mismatch / missing `Members: read`; OAuth missing/invalid/expired code + exchange-once, missing client credentials, invalid/replayed/tenant-mismatch/inactive-user state; installation absent from `/user/installations`, wrong app_id, cross-tenant, already-bound, concurrent claims, identity-API failure, revoked authorization; no token leakage + no binding after failed verification; **legacy re-verification** (unverified ACTIVE row stamped in place, failed re-verification stays unverified, verified identity never overwritten, cross-tenant re-verification rejected) |
+| `tests/unit/test_access_log_redaction.py` | Access-log filter redacts `code`/`state` query values (tuple and color-formatter dict args); non-sensitive queries and query-less paths preserved |
 | `tests/integration/test_github_installations.py` | Connect state single-use/forged; attach binds tenant; suspend/revoke purge; sync reconcile; webhook replay/unbound; router RBAC/CSRF; webhook endpoint signature/headers; webhook reconciliation (repos added, repository deleted/renamed/transferred/archived, installation suspend/unsuspend/new-permissions, non-integer id unbound) |
 | `tests/integration/test_github_seed.py` | Catalog seeding registers 28 global tools + 28 default tier policies (LOW→ALLOW, MEDIUM/HIGH→PENDING_APPROVAL); re-seed idempotent (no duplicates); action audited |
 

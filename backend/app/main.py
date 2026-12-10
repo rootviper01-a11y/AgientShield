@@ -16,6 +16,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from urllib.parse import parse_qsl, urlencode
 
 import structlog
 from fastapi import FastAPI, Request
@@ -53,6 +54,43 @@ structlog.configure(
     cache_logger_on_first_use=True,
 )
 log = structlog.get_logger(__name__)
+
+# ---------------------------------------------------------------
+# Access-log credential redaction
+# ---------------------------------------------------------------
+# Uvicorn's access logger records the full request target, including the query
+# string. The GitHub OAuth callback carries single-use credentials (``code`` and
+# ``state``) there; they must never reach the logs. Redact those parameter values
+# on every access-log record while preserving the rest of the request target.
+_SENSITIVE_QUERY_PARAMS = frozenset({"code", "state"})
+
+
+def _redact_access_path(path: str) -> str:
+    base, sep, query = path.partition("?")
+    if not sep:
+        return path
+    pairs = parse_qsl(query, keep_blank_values=True)
+    if not any(key in _SENSITIVE_QUERY_PARAMS for key, _ in pairs):
+        return path
+    redacted = urlencode(
+        [(key, "REDACTED" if key in _SENSITIVE_QUERY_PARAMS else value) for key, value in pairs]
+    )
+    return f"{base}?{redacted}"
+
+
+class _AccessLogRedactionFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, dict):
+            path = args.get("full_path")
+            if isinstance(path, str):
+                args["full_path"] = _redact_access_path(path)
+        elif isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
+            record.args = (*args[:2], _redact_access_path(args[2]), *args[3:])
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_AccessLogRedactionFilter())
 
 
 # ---------------------------------------------------------------

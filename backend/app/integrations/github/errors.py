@@ -116,7 +116,9 @@ class GithubOwnershipVerificationError(GithubIntegrationError):
 class GithubOrganizationAuthorityError(GithubIntegrationError):
     code = "GITHUB_ORGANIZATION_AUTHORITY_REQUIRED"
     status_code = 403
-    message = "Active organization administrator authority is required to connect this installation."
+    message = (
+        "Active organization administrator authority is required to connect this installation."
+    )
 
 
 class GithubInstallationUnverifiedError(GithubIntegrationError):
