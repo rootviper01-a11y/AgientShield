@@ -42,6 +42,7 @@ async def _actor(
     label: str,
     permissions: tuple[tuple[str, str], ...],
     organization: bool = False,
+    organization_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """A real, least-privilege administrator, optionally inside its own tenant."""
     suffix = uuid.uuid4().hex
@@ -55,8 +56,10 @@ async def _actor(
         )
         session.add_all([role, user])
         await session.flush()
-        tenant_id: uuid.UUID | None = None
-        if organization:
+        tenant_id: uuid.UUID | None = organization_id
+        if organization_id is not None:
+            user.organization_id = organization_id
+        elif organization:
             tenant = Organization(name=f"TEST crud {label} {suffix}")
             session.add(tenant)
             await session.flush()
@@ -77,7 +80,11 @@ async def _actor(
 
 
 async def _peer(
-    test_session_factory: Any, *, label: str = "peer", super_admin: bool = False
+    test_session_factory: Any,
+    *,
+    label: str = "peer",
+    super_admin: bool = False,
+    organization_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Another account in the directory, with no permissions of its own."""
     suffix = uuid.uuid4().hex
@@ -86,6 +93,7 @@ async def _peer(
             email=f"{label}-{suffix}@example.com",
             pw_hash=hash_password(_PASSWORD),
             full_name=f"TEST {label}",
+            organization_id=organization_id,
         )
         session.add(user)
         if super_admin:
@@ -97,6 +105,22 @@ async def _peer(
             session.add(UserRole(user_id=user.id, role_id=role.id))
         await session.commit()
         return {"id": user.id, "email": user.email}
+
+
+async def _shared_tenant(test_session_factory: Any) -> uuid.UUID:
+    """A tenant shared by an actor and its targets.
+
+    User administration requires a verifiable relationship: a shared organization
+    or an explicit creator link. These privilege-boundary tests place the actor and
+    targets in one tenant so the administration is in scope and the privilege rules
+    (not the ownership boundary) are what the assertions exercise. The ownership
+    boundary itself is covered by ``test_orgless_admin_ownership.py``.
+    """
+    async with test_session_factory() as session:
+        tenant = Organization(name=f"TEST crud shared {uuid.uuid4().hex}")
+        session.add(tenant)
+        await session.commit()
+        return tenant.id
 
 
 async def _events(test_session_factory: Any) -> list[dict[str, Any]]:
@@ -298,9 +322,15 @@ async def test_no_one_may_deactivate_themselves(
 async def test_reserved_administrator_cannot_be_deactivated(
     client: AsyncClient, test_session_factory: Any
 ) -> None:
-    admin = await _peer(test_session_factory, label="boss", super_admin=True)
+    tenant = await _shared_tenant(test_session_factory)
+    admin = await _peer(
+        test_session_factory, label="boss", super_admin=True, organization_id=tenant
+    )
     actor = await _actor(
-        test_session_factory, label="deactivator", permissions=(("users", "update"),)
+        test_session_factory,
+        label="deactivator",
+        permissions=(("users", "update"),),
+        organization_id=tenant,
     )
     csrf = await _login(client, actor)
     response = await client.patch(
@@ -326,13 +356,15 @@ async def test_update_unknown_user_is_not_found(
 async def test_role_assignment_and_removal_round_trip(
     client: AsyncClient, test_session_factory: Any
 ) -> None:
+    tenant = await _shared_tenant(test_session_factory)
     actor = await _actor(
         test_session_factory,
         label="assigner",
         permissions=(("users", "read"), ("users", "assign_role")),
+        organization_id=tenant,
     )
     grantable = await _actor(test_session_factory, label="grantable", permissions=())
-    target = await _peer(test_session_factory, label="assignee")
+    target = await _peer(test_session_factory, label="assignee", organization_id=tenant)
     csrf = await _login(client, actor)
 
     assigned = await client.post(
@@ -371,11 +403,17 @@ async def test_role_assignment_and_removal_round_trip(
 async def test_privilege_boundaries_on_role_membership(
     client: AsyncClient, test_session_factory: Any
 ) -> None:
+    tenant = await _shared_tenant(test_session_factory)
     actor = await _actor(
-        test_session_factory, label="gatekeeper", permissions=(("users", "assign_role"),)
+        test_session_factory,
+        label="gatekeeper",
+        permissions=(("users", "assign_role"),),
+        organization_id=tenant,
     )
-    admin = await _peer(test_session_factory, label="the-admin", super_admin=True)
-    other = await _peer(test_session_factory, label="unaffiliated")
+    admin = await _peer(
+        test_session_factory, label="the-admin", super_admin=True, organization_id=tenant
+    )
+    other = await _peer(test_session_factory, label="unaffiliated", organization_id=tenant)
     csrf = await _login(client, actor)
     super_role = await _role_id(test_session_factory, "super_admin")
 

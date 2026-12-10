@@ -12,7 +12,7 @@ from __future__ import annotations
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Index, String, func
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Index, String, func
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -33,6 +33,19 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         nullable=True,
         index=True,
     )
+    # Explicit ownership context for organization-less administrator accounts.
+    # NULL = platform-bootstrapped; manageable only by super_admin.
+    created_by_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True),
+        ForeignKey("users.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+    )
+    # TOTP MFA. The secret is stored base32-encoded and never logged or returned
+    # after enrollment; recovery codes live in ``mfa_recovery_codes`` hashed.
+    mfa_secret: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    mfa_enabled: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    mfa_last_timestep: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     # Relationships
     user_roles: Mapped[list[UserRole]] = relationship(
@@ -47,9 +60,29 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
     organization: Mapped[Organization | None] = relationship(
         back_populates="users", lazy="selectin"
     )
+    recovery_codes: Mapped[list[MfaRecoveryCode]] = relationship(
+        back_populates="user", lazy="select", cascade="all, delete-orphan", passive_deletes=True
+    )
 
     def __repr__(self) -> str:
         return f"<User id={self.id} email={self.email!r}>"
+
+
+class MfaRecoveryCode(UUIDPrimaryKeyMixin, Base):
+    """One-time-use MFA recovery codes. Only the argon2 hash is persisted."""
+
+    __tablename__ = "mfa_recovery_codes"
+
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    code_hash: Mapped[str] = mapped_column(String(512), nullable=False)
+    used_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    user: Mapped[User] = relationship(back_populates="recovery_codes")
+
+    def __repr__(self) -> str:
+        return f"<MfaRecoveryCode id={self.id} user={self.user_id} used={self.used_at is not None}>"
 
 
 class Role(TimestampMixin, Base):

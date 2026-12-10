@@ -10,6 +10,7 @@ from fastapi import Request
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.client_ip import client_ip
 from app.core.errors import ConflictError, NotFoundError
 from app.core.security import fingerprint_api_key, generate_api_key
 from app.models.agent import Agent
@@ -50,7 +51,7 @@ async def create_agent(
         actor_user_id=user.id,
         agent_id=agent.id,
         request_id=getattr(getattr(request, "state", None), "request_id", None),
-        source_ip=request.client.host if request and request.client else None,
+        source_ip=client_ip(request) if request else None,
     )
     return agent, raw_key
 
@@ -92,7 +93,7 @@ async def update_agent(
         actor_user_id=user.id,
         agent_id=agent.id,
         request_id=getattr(getattr(request, "state", None), "request_id", None),
-        source_ip=request.client.host if request and request.client else None,
+        source_ip=client_ip(request) if request else None,
     )
     return agent
 
@@ -120,7 +121,7 @@ async def set_suspension(
         actor_user_id=user.id,
         agent_id=agent.id,
         request_id=getattr(request.state, "request_id", None),
-        source_ip=request.client.host if request.client else None,
+        source_ip=client_ip(request),
     )
     await session.flush()
     return agent
@@ -141,5 +142,5 @@ async def deactivate_agent(
         actor_user_id=user.id,
         agent_id=agent.id,
         request_id=getattr(request.state, "request_id", None),
-        source_ip=request.client.host if request.client else None,
+        source_ip=client_ip(request),
     )

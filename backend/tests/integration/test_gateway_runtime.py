@@ -823,6 +823,7 @@ async def test_gateway_rate_limit_returns_429(
 ) -> None:
     class _Settings:
         rate_limit_gateway_per_minute = 1
+        rate_limit_gateway_tenant_per_minute = 1000
 
     monkeypatch.setattr("app.gateway.auth.get_settings", lambda: _Settings())
 

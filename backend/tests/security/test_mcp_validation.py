@@ -63,7 +63,7 @@ async def test_mcp_requires_authentication_and_does_not_execute(
 ) -> None:
     rpc = _rpc(f"req-{uuid.uuid4().hex[:8]}")
     response = await client.post("/gateway/v1/mcp", json=rpc)
-    assert response.status_code == 200
+    assert response.status_code == 401
     body = response.json()
     # Without X-Agent-ID / X-Agent-API-Key the call cannot reach any adapter.
     assert body["error"]["code"] in (-32000, -32602)

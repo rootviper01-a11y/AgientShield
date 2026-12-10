@@ -55,9 +55,9 @@ async def list_users_route(
     *,
     page: Annotated[int, Query(ge=1)] = 1,
     page_size: Annotated[int, Query(ge=1, le=100)] = 25,
-    _actor: Annotated[User, Depends(require_permission("users", "read"))],
+    actor: Annotated[User, Depends(require_permission("users", "read"))],
 ) -> UserListResponse:
-    users, total = await list_user_page(session, page, page_size)
+    users, total = await list_user_page(session, actor, page, page_size)
     return UserListResponse(
         data=[serialize_user(user) for user in users],
         meta={"page": page, "page_size": page_size, "total": total},

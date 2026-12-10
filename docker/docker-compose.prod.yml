@@ -10,9 +10,11 @@ services:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: ${POSTGRES_ROOT_PASSWORD:?POSTGRES_ROOT_PASSWORD must be set}
       POSTGRES_DB: agentshield
+      AGENTSHIELD_DB_PASSWORD: ${AGENTSHIELD_DB_PASSWORD:?AGENTSHIELD_DB_PASSWORD must be set}
+      MIGRATOR_DB_PASSWORD: ${MIGRATOR_DB_PASSWORD:?MIGRATOR_DB_PASSWORD must be set}
     volumes:
       - db_data:/var/lib/postgresql/data
-      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./postgres/init.sh:/docker-entrypoint-initdb.d/init.sh:ro
     networks:
       - agentshield_internal
     healthcheck:
@@ -51,6 +53,9 @@ services:
     env_file:
       - ../.env.production
     environment:
+      # Fail-fast: the application refuses to boot in production with development
+      # defaults. Never set this to "development" here.
+      ENVIRONMENT: production
       DATABASE_URL: postgresql+asyncpg://agentshield:${AGENTSHIELD_DB_PASSWORD:?AGENTSHIELD_DB_PASSWORD must be set}@db:5432/agentshield
       DATABASE_URL_SYNC: postgresql://agentshield_migrator:${MIGRATOR_DB_PASSWORD:?MIGRATOR_DB_PASSWORD must be set}@db:5432/agentshield
       DATABASE_URL_MIGRATOR: postgresql://agentshield_migrator:${MIGRATOR_DB_PASSWORD}@db:5432/agentshield

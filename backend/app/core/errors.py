@@ -52,6 +52,16 @@ class InvalidAPIKeyError(AuthenticationError):
     message = "Invalid or missing API key."
 
 
+class MfaRequiredError(AuthenticationError):
+    code = "MFA_REQUIRED"
+    message = "Multi-factor verification is required to complete sign-in."
+
+
+class MfaVerificationError(AuthenticationError):
+    code = "MFA_VERIFICATION_FAILED"
+    message = "The verification code is invalid or has already been used."
+
+
 # ---------------------------------------------------------------
 # Authorization errors
 # ---------------------------------------------------------------
@@ -69,6 +79,11 @@ class InsufficientRoleError(AuthorizationError):
 class OwnershipError(AuthorizationError):
     code = "RESOURCE_OWNERSHIP"
     message = "You do not own this resource."
+
+
+class TenantSuspendedError(AuthorizationError):
+    code = "TENANT_SUSPENDED"
+    message = "This organization is suspended and cannot perform this operation."
 
 
 # ---------------------------------------------------------------
@@ -173,3 +188,9 @@ class RateLimitError(AgentShieldError):
     code = "RATE_LIMIT_EXCEEDED"
     status_code = 429
     message = "Too many requests. Please slow down."
+
+
+class ConcurrencyLimitError(AgentShieldError):
+    code = "CONCURRENCY_LIMIT_EXCEEDED"
+    status_code = 429
+    message = "Too many concurrent executions for this agent or tenant. Retry shortly."

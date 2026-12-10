@@ -815,7 +815,7 @@ agentshield/
 ├── scripts/
 │   ├── setup-dev.sh                   ← One-command dev bootstrap
 │   ├── run-tests.sh
-│   └── create-admin.py                ← One-time superadmin creation CLI
+│   └── create_admin.py                ← One-time superadmin creation CLI
 │
 └── .env.example                       ← Template; real .env is gitignored
 ```
@@ -844,7 +844,7 @@ agentshield/
 4. cd backend
    uv sync                       ← Install Python deps
    alembic upgrade head           ← Run migrations
-   python scripts/create-admin.py ← Create first superadmin
+   python scripts/create_admin.py ← Create first superadmin
    uvicorn app.main:app --reload  ← Start API on :8000
 5. cd frontend
    pnpm install
@@ -1166,9 +1166,9 @@ exclude_lines = ["pragma: no cover", "raise NotImplementedError"]
 
 | Feature | Rationale for Deferral |
 |---------|------------------------|
-| MCP (Model Context Protocol) integration | Protocol finalization ongoing; add as a gateway adapter after core gateway is stable |
+| MCP (Model Context Protocol) integration | **Implemented** — `POST /gateway/v1/mcp`, `tools/call` only, routed through the same gateway enforcement path. See `docs/MCP_INTEGRATION.md`. Remaining MCP methods and transports are still out of scope. |
 | Email/Slack notification for approvals | Requires external service config; polling works for MVP |
-| Multi-tenant isolation | Adds significant schema and query complexity; single-tenant first |
+| Multi-tenant isolation | **Implemented** — organizations are the tenant boundary. Users, agents, tools, policies and GitHub installations/repositories carry `organization_id`; events, approvals and executions are scoped through their agent/actor. Tenant lifecycle (provision/suspend/activate) is super-admin-only and suspension fails closed at the console, gateway and MCP. See `docs/multi-tenant-architecture.md`. Remaining: per-tenant quotas/billing and tenant self-service provisioning are out of scope. |
 | Webhook delivery for audit events | SIEM integration; implement when customer requests it |
 | OAuth2/OIDC for dashboard users | Password auth is sufficient for internal tools; SSO when enterprise customers arrive |
 | Horizontal scaling (multiple gateway replicas) | Single instance handles thousands of RPS; scale when metrics show need |
@@ -1213,7 +1213,7 @@ exclude_lines = ["pragma: no cover", "raise NotImplementedError"]
 
 ## Assumptions
 
-1. **Single-tenant MVP**: One organization runs one instance. Multi-tenancy is a future enterprise feature.
+1. **Multi-tenant**: Organizations are the tenant boundary within a single instance. Isolation is derived from the authenticated identity's `organization_id` (never client-supplied) and enforced at the repository and service layers and at the gateway/MCP. See `docs/multi-tenant-architecture.md`.
 2. **AI agents are not browser-based**: They call the gateway from server-side SDKs, not from a browser. CORS is not needed on the gateway.
 3. **Low-to-moderate tool-call volume for MVP**: ≤ 1,000 calls/minute. The architecture handles this without horizontal scaling.
 4. **Approvers are online**: The approval workflow assumes a human reviewer monitors the dashboard. Async notification (email/Slack) is a future feature.
@@ -1223,4 +1223,4 @@ exclude_lines = ["pragma: no cover", "raise NotImplementedError"]
 
 ---
 
-*Document last updated: 2026-10-31. Next review: after Phase 3 completion.*
+*Document last updated: 2026-11-18 (STEP 6 multi-tenant architecture). Next review: after Phase 3 completion.*

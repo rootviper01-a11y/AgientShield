@@ -45,6 +45,9 @@ class ExecutionOutcome:
     status: ToolExecutionStatus
     result_hash: str | None
     error_code: str | None
+    # The adapter's result body, returned to the authorized caller only. It is
+    # never persisted (only result_hash is) and never logged. None on failure.
+    result: dict[str, Any] | None = None
 
 
 _ADAPTERS: dict[str, Adapter] = {}
@@ -111,4 +114,5 @@ async def execute_tool(
         status=ToolExecutionStatus.SUCCEEDED,
         result_hash=_hash_result(result),
         error_code=None,
+        result=result,
     )

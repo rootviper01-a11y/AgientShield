@@ -55,7 +55,10 @@ class RequestBodyLimitMiddleware:
         async def replay_body() -> Message:
             nonlocal replayed
             if replayed:
-                return {"type": "http.disconnect"}
+                # The body is already drained, so the original channel now carries
+                # only real disconnects. Synthesizing one here would cancel
+                # StreamingResponse's disconnect listener and truncate the response.
+                return await receive()
             replayed = True
             return {"type": "http.request", "body": bytes(body), "more_body": False}
 

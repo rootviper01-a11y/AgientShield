@@ -33,6 +33,10 @@ dependencies = [
     # --- Security ---
     "argon2-cffi==23.1.0",     # Password + API key hashing
     "python-multipart==0.0.31", # Form parsing for login
+    # Fernet encryption-at-rest for GitHub installation tokens and RS256 signing
+    # of GitHub App JWTs. `cryptography` ships inline typings (py.typed); the App
+    # JWT is assembled manually so no separate JWT library is required.
+    "cryptography==43.0.3",
 
     # --- Utilities ---
     # `python-jose` was removed: nothing in app/ or tests/ imported it, the session
@@ -71,6 +75,10 @@ addopts = "--tb=short -q"
 [tool.coverage.run]
 source = ["app"]
 omit = ["tests/*", "migrations/*"]
+# SQLAlchemy's async driver resumes coroutines inside greenlets and argon2 hashing
+# runs via anyio worker threads. Without both, the tracer drops every line after
+# the first await in a frame, so genuinely exercised code is reported as missing.
+concurrency = ["thread", "greenlet"]
 
 [tool.coverage.report]
 fail_under = 80

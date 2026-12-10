@@ -16,6 +16,7 @@ from sqlalchemy import Select, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.client_ip import client_ip
 from app.core.dependencies import authenticated_user, require_permission
 from app.core.errors import NotFoundError
 from app.db.session import DbSession
@@ -425,7 +426,7 @@ async def _review_approval(
         actor_user_id=actor.id,
         agent_id=approval.tool_call_event.agent_id,
         request_id=getattr(request.state, "request_id", None),
-        source_ip=request.client.host if request.client else None,
+        source_ip=client_ip(request),
     )
     await session.commit()
     event = approval.tool_call_event
@@ -549,7 +550,11 @@ async def list_audit_log(
     )
     auth_count = int(await session.scalar(select(func.count()).select_from(auth.subquery())) or 0)
     total = security_count + auth_count
-    take = page * page_size
+    # The merged stream is sorted in Python, so each table must contribute its
+    # top ``page * page_size`` rows. Bound that window to the same 10,000-row cap
+    # the export uses; otherwise a huge ``page`` would materialize the entire
+    # audit history in memory (privileged DoS).
+    take = min(page * page_size, 10_000)
     security_rows = (
         await session.scalars(security.order_by(SecurityEvent.occurred_at.desc()).limit(take))
     ).all()

@@ -16,6 +16,7 @@ import logging
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from urllib.parse import parse_qsl, urlencode
 
 import structlog
 from fastapi import FastAPI, Request
@@ -29,6 +30,7 @@ from starlette.responses import Response
 
 from app.config import get_settings
 from app.core.errors import AgentShieldError
+from app.core.middleware import RequestBodyLimitMiddleware
 from app.core.redis_client import close_redis, get_redis, init_redis
 from app.db.session import check_db, close_db, init_db
 
@@ -52,6 +54,43 @@ structlog.configure(
     cache_logger_on_first_use=True,
 )
 log = structlog.get_logger(__name__)
+
+# ---------------------------------------------------------------
+# Access-log credential redaction
+# ---------------------------------------------------------------
+# Uvicorn's access logger records the full request target, including the query
+# string. The GitHub OAuth callback carries single-use credentials (``code`` and
+# ``state``) there; they must never reach the logs. Redact those parameter values
+# on every access-log record while preserving the rest of the request target.
+_SENSITIVE_QUERY_PARAMS = frozenset({"code", "state"})
+
+
+def _redact_access_path(path: str) -> str:
+    base, sep, query = path.partition("?")
+    if not sep:
+        return path
+    pairs = parse_qsl(query, keep_blank_values=True)
+    if not any(key in _SENSITIVE_QUERY_PARAMS for key, _ in pairs):
+        return path
+    redacted = urlencode(
+        [(key, "REDACTED" if key in _SENSITIVE_QUERY_PARAMS else value) for key, value in pairs]
+    )
+    return f"{base}?{redacted}"
+
+
+class _AccessLogRedactionFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if isinstance(args, dict):
+            path = args.get("full_path")
+            if isinstance(path, str):
+                args["full_path"] = _redact_access_path(path)
+        elif isinstance(args, tuple) and len(args) >= 3 and isinstance(args[2], str):
+            record.args = (*args[:2], _redact_access_path(args[2]), *args[3:])
+        return True
+
+
+logging.getLogger("uvicorn.access").addFilter(_AccessLogRedactionFilter())
 
 
 # ---------------------------------------------------------------
@@ -108,10 +147,19 @@ def create_app() -> FastAPI:
     from app.api.router import router as api_router
     from app.auth.router import router as auth_router
     from app.gateway.router import router as gateway_router
+    from app.integrations.github.adapters import register_github_adapters
+    from app.integrations.github.router import webhook_router as github_webhook_router
+
+    # Register GitHub tools as gateway adapters. They execute only through the
+    # central gateway's single path; registration grants no execution rights.
+    register_github_adapters()
 
     app.include_router(auth_router, prefix="/auth", tags=["Authentication"])
     app.include_router(api_router, prefix="/api/v1", tags=["Admin API"])
     app.include_router(gateway_router, prefix="/gateway/v1", tags=["Security Gateway"])
+    # Public, HMAC-verified GitHub webhook receiver (no session auth; signature
+    # is the trust boundary). Mounted outside the admin API.
+    app.include_router(github_webhook_router, prefix="/webhooks/github", tags=["GitHub Webhooks"])
 
     # -----------------------------------------------------------
     # Health endpoint (no auth required)
@@ -160,6 +208,10 @@ def create_app() -> FastAPI:
         response = await call_next(request)
         response.headers["X-Request-ID"] = request_id
         return response
+
+    # Added last so it wraps everything else: a streamed body with no Content-Length
+    # must be capped before any route buffers it, including the MCP JSON-RPC parser.
+    app.add_middleware(RequestBodyLimitMiddleware, max_body_bytes=settings.max_request_body_bytes)
 
     # -----------------------------------------------------------
     # Global exception handlers

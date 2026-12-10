@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import get_settings
+from app.core.client_ip import client_ip
 from app.core.dependencies import require_permission
 from app.core.errors import NotFoundError
 from app.db.session import DbSession
@@ -303,7 +304,7 @@ async def simulate_policy_route(
         tool=tool,
         request={
             "id": body.request_id,
-            "source_ip": request.client.host if request.client else None,
+            "source_ip": client_ip(request),
         },
         resource={"type": "tool", "id": str(tool.id), "name": tool.name},
         context={**body.context, "arguments": body.arguments, "risk": risk.to_dict()},
@@ -372,7 +373,7 @@ async def simulate_policy_route(
         },
         actor_user_id=user.id,
         request_id=getattr(request.state, "request_id", None),
-        source_ip=request.client.host if request.client else None,
+        source_ip=client_ip(request),
     )
     await session.commit()
     settings = get_settings()

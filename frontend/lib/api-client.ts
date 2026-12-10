@@ -269,6 +269,42 @@ export const threatSignals = {
     request<PageResponse<SecurityEvent>>(`/api/v1/threat-signals${queryString(params)}`, {}, false),
 };
 
+// ---------------------------------------------------------------
+// GitHub integration (installation management; no tokens reach the browser)
+// ---------------------------------------------------------------
+export const github = {
+  status: () => request<GithubStatus>("/api/v1/github/status"),
+
+  seedCatalog: () =>
+    request<GithubCatalogSeed>("/api/v1/github/catalog", { method: "POST" }),
+
+  connect: () =>
+    request<GithubConnect>("/api/v1/github/installations/connect", { method: "POST" }),
+
+  listInstallations: () => request<GithubInstallation[]>("/api/v1/github/installations"),
+
+  repositories: (installationId: string) =>
+    request<GithubRepository[]>(`/api/v1/github/installations/${installationId}/repositories`),
+
+  sync: (installationId: string) =>
+    request<GithubSync>(`/api/v1/github/installations/${installationId}/sync`, { method: "POST" }),
+
+  suspend: (installationId: string) =>
+    request<GithubInstallation>(`/api/v1/github/installations/${installationId}/suspend`, {
+      method: "POST",
+    }),
+
+  resume: (installationId: string) =>
+    request<GithubInstallation>(`/api/v1/github/installations/${installationId}/resume`, {
+      method: "POST",
+    }),
+
+  disconnect: (installationId: string) =>
+    request<GithubInstallation>(`/api/v1/github/installations/${installationId}`, {
+      method: "DELETE",
+    }),
+};
+
 function queryString(params?: Record<string, string | number | undefined>): string {
   if (!params) return "";
   const query = new URLSearchParams();
@@ -409,4 +445,61 @@ export type AuditEntry = {
   reason: string | null;
   risk_score: number | null;
   request_id: string | null;
+};
+
+export type GithubStatus = {
+  configured: boolean;
+  app_slug: string | null;
+  callback_configured: boolean;
+  webhook_secret_configured: boolean;
+  user_oauth_configured: boolean;
+};
+
+export type GithubCatalogSeed = {
+  tools_created: number;
+  policies_created: number;
+  catalog_size: number;
+};
+
+export type GithubConnect = {
+  install_url: string;
+  state: string;
+  expires_in: number;
+};
+
+export type GithubInstallation = {
+  id: string;
+  installation_id: number;
+  account_login: string;
+  account_type: string;
+  repository_selection: string;
+  status: "ACTIVE" | "SUSPENDED" | "REVOKED";
+  permissions: Record<string, string>;
+  app_id: string | null;
+  repository_count: number;
+  github_user_id: number | null;
+  ownership_verified: boolean;
+  ownership_verified_at: string | null;
+  verification_method: string | null;
+  created_at: string;
+  updated_at: string;
+};
+
+export type GithubRepository = {
+  id: string;
+  github_repo_id: number;
+  full_name: string;
+  owner: string;
+  name: string;
+  private: boolean;
+  default_branch: string | null;
+  is_active: boolean;
+};
+
+export type GithubSync = {
+  installation_id: number;
+  discovered: number;
+  added: number;
+  deactivated: number;
+  total_active: number;
 };

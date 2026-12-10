@@ -13,7 +13,6 @@ from typing import Any
 
 import pytest
 from httpx import AsyncClient
-from sqlalchemy import select
 
 from app.core.security import hash_password
 from app.models.organization import Organization
@@ -28,13 +27,6 @@ async def _login(client: AsyncClient, principal: dict[str, Any]) -> dict[str, st
     )
     assert response.status_code == 200, response.text
     return {"X-CSRF-Token": response.json()["csrf_token"]}
-
-
-async def _admin(client: AsyncClient) -> dict[str, str]:
-    suffix = uuid.uuid4().hex
-    async with client.app.state.session_factory() as session:  # type: ignore[attr-defined]
-        pass
-    return {}
 
 
 async def _setup(client: AsyncClient, csrf: dict[str, str]) -> dict[str, str]:
@@ -135,16 +127,17 @@ async def test_me_permissions_are_server_derived(
             ]
         )
         await session.commit()
-        scoped_id = scoped.id
 
     as_scoped = await _login(
         client, {"email": f"console-limited-{suffix}@example.com", "password": _PASSWORD}
     )
     mine = await client.get("/api/v1/me/permissions", headers=as_scoped)
     assert mine.status_code == 200, mine.text
-    assert await client.get("/api/v1/me/permissions").status_code == 401
     assert [tuple(item) for item in mine.json()] == [("agents", "read")]
-    assert scoped_id is not None
+
+    client.cookies.clear()
+    anonymous = await client.get("/api/v1/me/permissions")
+    assert anonymous.status_code == 401, anonymous.text
 
 
 @pytest.mark.asyncio
@@ -153,8 +146,20 @@ async def test_console_listings_and_filters(
 ) -> None:
     csrf = await _login(client, registered_test_admin)
     setup = await _setup(client, csrf)
+    deny_policy = await client.post(
+        "/api/v1/policies",
+        json={
+            "name": f"console-deny-{setup['suffix']}",
+            "type": "ABAC",
+            "effect": "DENY",
+            "priority": 1,
+            "agent_id": setup["agent_id"],
+        },
+        headers=csrf,
+    )
+    assert deny_policy.status_code == 201, deny_policy.text
     denied = await _call(client, setup, {"value": "x" * 300})
-    assert denied["decision"] in {"ALLOW", "DENY", "REQUIRE_APPROVAL"}
+    assert denied["decision"] == "DENY", denied
 
     tools = await client.get(
         "/api/v1/tools", params={"search": setup["tool_name"], "page": 1, "page_size": 10}
@@ -180,6 +185,7 @@ async def test_console_listings_and_filters(
     events = await client.get("/api/v1/authorization-events", params={"decision": "deny"})
     assert events.status_code == 200, events.text
     assert all(item["decision"] == "DENY" for item in events.json()["data"])
+    assert denied["request_id"] in {item["request_id"] for item in events.json()["data"]}
 
     filtered = await client.get(
         "/api/v1/authorization-events",
@@ -226,7 +232,13 @@ async def test_console_listings_and_filters(
 
     signals = await client.get("/api/v1/threat-signals", params={"search": "TOOLS"})
     assert signals.status_code == 200, signals.text
-    assert {item["event_type"] for item in signals.json()["data"]} == {"AGENT_TOOLS_CONFIGURED"}
+    # AGENT_TOOLS_CONFIGURED is MEDIUM; threat signals only surface HIGH/CRITICAL.
+    assert signals.json()["data"] == []
+
+    high = await client.get("/api/v1/threat-signals", params={"search": "DENIED"})
+    assert high.status_code == 200, high.text
+    assert {item["event_type"] for item in high.json()["data"]} == {"GATEWAY_TOOL_CALL_DENIED"}
+    assert all(item["severity"] in {"HIGH", "CRITICAL"} for item in high.json()["data"])
 
     no_signals = await client.get("/api/v1/threat-signals", params={"search": "nothing-matches"})
     assert no_signals.json()["data"] == []
@@ -278,9 +290,7 @@ async def test_approvals_listing_and_review_flow(
     assert rejected.json()["reviewed_by_id"] == str(registered_test_admin["id"])
 
     high_severity = await client.get("/api/v1/threat-signals", params={"search": "APPROVAL"})
-    assert "APPROVAL_REJECTED" in {
-        item["event_type"] for item in high_severity.json()["data"]
-    }
+    assert "APPROVAL_REJECTED" in {item["event_type"] for item in high_severity.json()["data"]}
 
     approved = await _call(client, setup, {"value": "second"})
     ok = await client.post(
@@ -317,13 +327,17 @@ async def test_registry_validation_and_scoping(
     for payload in (
         {"name": f"bad.a.{suffix}", "schema_json": {"type": "string"}},
         {"name": f"bad.b.{suffix}", "schema_json": {"type": "object", "pattern": "("}},
-        {"name": f"bad.c.{suffix}", "schema_json": {}},
     ):
         response = await client.post("/api/v1/registry/tools", json=payload, headers=csrf)
-        if payload["schema_json"] == {}:
-            assert response.status_code == 201, response.text
-        else:
-            assert response.status_code == 422, (payload, response.text)
+        assert response.status_code == 422, (payload, response.text)
+
+    normalized = await client.post(
+        "/api/v1/registry/tools",
+        json={"name": f"bad.c.{suffix}", "schema_json": {}},
+        headers=csrf,
+    )
+    assert normalized.status_code == 201, normalized.text
+    assert normalized.json()["schema_json"] == {"type": "object", "additionalProperties": False}
 
     patched = await client.patch(
         f"/api/v1/registry/tools/{tool_id}",
@@ -362,12 +376,19 @@ async def test_registry_validation_and_scoping(
     scoped = await client.get(f"/api/v1/registry/agents/{agent_id}/tools")
     assert scoped.json()["data"][0]["is_allowed"] is True
 
-    empty = await client.put(f"/api/v1/registry/agents/{agent_id}/tools", json={"tool_ids": []})
-    assert empty.status_code == 422 or (
-        await client.put(
-            f"/api/v1/registry/agents/{agent_id}/tools", json={"tool_ids": []}, headers=csrf
-        )
-    ).status_code == 200
+    without_csrf = await client.put(
+        f"/api/v1/registry/agents/{agent_id}/tools", json={"tool_ids": []}
+    )
+    assert without_csrf.status_code == 403, without_csrf.text
+    assert without_csrf.json()["error"]["code"] == "CSRF_VALIDATION_FAILED"
+
+    cleared = await client.put(
+        f"/api/v1/registry/agents/{agent_id}/tools", json={"tool_ids": []}, headers=csrf
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["data"] == []
+    after_clear = await client.get(f"/api/v1/registry/agents/{agent_id}/tools", headers=csrf)
+    assert after_clear.json()["data"] == []
 
     foreign = await client.put(
         f"/api/v1/registry/agents/{agent_id}/tools",
@@ -485,23 +506,42 @@ async def test_console_requires_permissions(client: AsyncClient) -> None:
     ):
         assert (await client.get(path)).status_code == 401, path
 
-    async with client.__class__(**{}).__dict__.get("_noop", _dummy()):  # pragma: no cover
-        pass
-
-
-async def _dummy():  # pragma: no cover - placeholder guard
-    from contextlib import asynccontextmanager
-
-    @asynccontextmanager
-    async def _noop():
-        yield
-
-    return _noop()
-
 
 @pytest.mark.asyncio
-async def test_consent_selection_is_not_used(
-    client: AsyncClient, registered_test_admin: dict[str, Any], test_session_factory: Any
+async def test_client_supplied_privileges_are_ignored(
+    client: AsyncClient, test_session_factory: Any
 ) -> None:
-    roles = await test_session_factory().execute(select(Role.name))
-    assert "super_admin" in set(roles.scalars()) or True
+    """Effective permissions come from stored grants, never from request headers."""
+    suffix = uuid.uuid4().hex
+    email = f"console-claim-{suffix}@example.com"
+    async with test_session_factory() as session:
+        role = Role(name=f"console_claim_{suffix[:10]}", description="TEST FIXTURE")
+        claimant = User(email=email, pw_hash=hash_password(_PASSWORD), full_name="TEST claimant")
+        session.add_all([role, claimant])
+        await session.flush()
+        session.add(UserRole(user_id=claimant.id, role_id=role.id))
+        session.add(RolePermission(role_id=role.id, resource="agents", permission="read"))
+        await session.commit()
+
+    csrf = await _login(client, {"email": email, "password": _PASSWORD})
+    forged = {
+        **csrf,
+        "X-Role": "super_admin",
+        "X-Permissions": "users:create,users:assign_role",
+        "X-Organization-ID": str(uuid.uuid4()),
+    }
+    mine = await client.get("/api/v1/me/permissions", headers=forged)
+    assert mine.status_code == 200, mine.text
+    assert [tuple(item) for item in mine.json()] == [("agents", "read")]
+
+    escalation = await client.post(
+        "/api/v1/users",
+        json={
+            "email": f"escalated-{suffix}@example.com",
+            "full_name": "TEST escalated",
+            "password": _PASSWORD,
+        },
+        headers=forged,
+    )
+    assert escalation.status_code == 403, escalation.text
+    assert escalation.json()["error"]["code"] == "FORBIDDEN"

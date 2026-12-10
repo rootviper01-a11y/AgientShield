@@ -12,7 +12,9 @@ import {
   Clock3,
   FileKey2,
   Fingerprint,
+  Github,
   KeyRound,
+  Plug,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -27,6 +29,7 @@ import {
   auditLog,
   auth,
   authorizationEvents,
+  github,
   policies,
   threatSignals,
   tools,
@@ -34,6 +37,9 @@ import {
   type Agent,
   type ApprovalRequest,
   type AuditEntry,
+  type GithubInstallation,
+  type GithubRepository,
+  type GithubStatus,
   type PageParams,
   type PageResponse,
   type PolicyRecord,
@@ -1846,5 +1852,340 @@ function InfoRow({ label, value }: { label: string; value: string }) {
         {value}
       </span>
     </div>
+  );
+}
+
+export function IntegrationsPage() {
+  const canRead = usePermission("integrations", "read");
+  const canManage = usePermission("integrations", "manage");
+  const [status, setStatus] = useState<GithubStatus | null>(null);
+  const [installations, setInstallations] = useState<GithubInstallation[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
+  const [notice, setNotice] = useState("");
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const [confirmDisconnect, setConfirmDisconnect] = useState<GithubInstallation | null>(null);
+  const [repoView, setRepoView] = useState<{
+    installation: GithubInstallation;
+    repositories: GithubRepository[];
+  } | null>(null);
+
+  const reload = useCallback(async () => {
+    setLoading(true);
+    setError("");
+    try {
+      const [statusResult, installationResult] = await Promise.all([
+        github.status(),
+        github.listInstallations(),
+      ]);
+      setStatus(statusResult);
+      setInstallations(installationResult);
+    } catch (reason) {
+      setError(
+        reason instanceof ApiClientError
+          ? reason.error.message
+          : "The GitHub integration could not be loaded.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void reload();
+  }, [reload]);
+
+  async function runAction(id: string, action: () => Promise<unknown>, success: string) {
+    setBusyId(id);
+    setNotice("");
+    setError("");
+    try {
+      await action();
+      setNotice(success);
+      await reload();
+    } catch (reason) {
+      setError(reason instanceof ApiClientError ? reason.error.message : "The action failed.");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function connect() {
+    setNotice("");
+    setError("");
+    try {
+      const result = await github.connect();
+      window.location.assign(result.install_url);
+    } catch (reason) {
+      setError(
+        reason instanceof ApiClientError ? reason.error.message : "Could not start the GitHub flow.",
+      );
+    }
+  }
+
+  async function viewRepositories(installation: GithubInstallation) {
+    setBusyId(installation.id);
+    setError("");
+    try {
+      const repositories = await github.repositories(installation.id);
+      setRepoView({ installation, repositories });
+    } catch (reason) {
+      setError(
+        reason instanceof ApiClientError ? reason.error.message : "Repositories could not be loaded.",
+      );
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  return (
+    <>
+      <PageTitle
+        eyebrow="System"
+        title="GitHub integration"
+        description="Connect a GitHub App installation, review discovered repositories, and manage status. Every GitHub operation still passes through the AgentShield gateway."
+        action={
+          canManage ? (
+            <div className="flex gap-2">
+              <button
+                className={neutralButton}
+                onClick={() =>
+                  void runAction("catalog", () => github.seedCatalog(), "GitHub tool catalog registered.")
+                }
+                disabled={busyId === "catalog"}
+              >
+                <Wrench size={14} /> Register catalog
+              </button>
+              <button className={primaryButton} onClick={() => void connect()} disabled={!status?.configured}>
+                <Plug size={14} /> Connect GitHub
+              </button>
+            </div>
+          ) : undefined
+        }
+      />
+      {notice && (
+        <p role="status" className="mb-4 rounded-lg bg-cyan-50 p-3 text-xs text-cyan-800">
+          {notice}
+        </p>
+      )}
+      {loading ? (
+        <Panel>
+          <LoadingState label="Loading GitHub integration" />
+        </Panel>
+      ) : error ? (
+        <Panel>
+          <ErrorState message={error} onRetry={() => void reload()} />
+        </Panel>
+      ) : (
+        <div className="grid gap-4">
+          <Panel title="Integration status" description="Configuration reported by the backend (no secrets are exposed)">
+            <div className="grid gap-4 px-5 pb-5 sm:grid-cols-2 xl:grid-cols-4">
+              <InfoRow label="App configured" value={status?.configured ? "Yes" : "No"} />
+              <InfoRow label="App slug" value={status?.app_slug || "—"} />
+              <InfoRow label="Callback configured" value={status?.callback_configured ? "Yes" : "No"} />
+              <InfoRow label="Webhook secret" value={status?.webhook_secret_configured ? "Configured" : "Missing"} />
+              <InfoRow label="User OAuth (identity check)" value={status?.user_oauth_configured ? "Configured" : "Missing"} />
+            </div>
+            {!status?.configured && (
+              <p className="border-t border-slate-100 px-5 py-3 text-[11px] text-amber-700">
+                The GitHub App is not configured. Set GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY and
+                GITHUB_APP_SLUG on the backend, then restart it. See docs/github-integration.md.
+              </p>
+            )}
+            {status?.configured && !status?.user_oauth_configured && (
+              <p className="border-t border-slate-100 px-5 py-3 text-[11px] text-amber-700">
+                User-to-server OAuth is not configured, so installations cannot be ownership-verified
+                and cannot be bound. Set GITHUB_CLIENT_ID and GITHUB_CLIENT_SECRET, enable &quot;Request
+                user authorization (OAuth) during installation&quot;, and grant the App the Organization
+                permission &quot;Members: read&quot;. See docs/github-integration.md.
+              </p>
+            )}
+          </Panel>
+
+          <Panel
+            title="Connected installations"
+            description="Each installation is bound to your tenant; repositories form the gateway allowlist"
+            action={
+              <button aria-label="Refresh installations" onClick={() => void reload()} className={neutralButton}>
+                <RefreshCw size={14} /> Refresh
+              </button>
+            }
+          >
+            <DataTable
+              rows={installations}
+              rowKey={(row) => row.id}
+              emptyTitle="No GitHub installations"
+              emptyDescription="Connect a GitHub App installation to discover repositories and enable GitHub tools."
+              columns={[
+                {
+                  key: "account",
+                  label: "Account",
+                  render: (row) => (
+                    <span className="flex items-center gap-2 font-semibold text-slate-700">
+                      <Github size={14} className="text-slate-400" />
+                      {row.account_login}
+                      <span className="text-[10px] font-normal text-slate-400">{row.account_type}</span>
+                    </span>
+                  ),
+                },
+                { key: "installation", label: "Installation ID", render: (row) => row.installation_id },
+                { key: "status", label: "Status", render: (row) => <StatusPill value={row.status} /> },
+                {
+                  key: "verification",
+                  label: "Ownership",
+                  render: (row) =>
+                    row.ownership_verified ? (
+                      <span className="flex flex-col gap-0.5">
+                        <span className="inline-flex w-fit items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-700">
+                          Verified
+                        </span>
+                        {row.verification_method && (
+                          <span className="text-[10px] text-slate-400">
+                            {row.verification_method === "organization_admin"
+                              ? "Org admin"
+                              : row.verification_method === "personal_account_owner"
+                                ? "Account owner"
+                                : row.verification_method}
+                          </span>
+                        )}
+                      </span>
+                    ) : (
+                      <span
+                        className="inline-flex w-fit items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-700"
+                        title="Legacy installation bound before ownership verification. Reconnect to verify; gateway operations are blocked until then."
+                      >
+                        Unverified
+                      </span>
+                    ),
+                },
+                { key: "repos", label: "Repositories", render: (row) => row.repository_count },
+                {
+                  key: "actions",
+                  label: "Actions",
+                  className: "text-right",
+                  render: (row) => (
+                    <div className="flex flex-wrap justify-end gap-1.5">
+                      <button
+                        className={neutralButton}
+                        disabled={busyId === row.id}
+                        onClick={() => void viewRepositories(row)}
+                      >
+                        Repos
+                      </button>
+                      {canManage && !row.ownership_verified && status?.configured && (
+                        <button
+                          className={neutralButton}
+                          disabled={busyId === row.id}
+                          title="Re-run the GitHub OAuth connect flow to verify ownership of this installation"
+                          onClick={() => void connect()}
+                        >
+                          Re-verify
+                        </button>
+                      )}
+                      {canManage && row.status === "ACTIVE" && (
+                        <>
+                          <button
+                            className={neutralButton}
+                            disabled={busyId === row.id}
+                            onClick={() =>
+                              void runAction(row.id, () => github.sync(row.id), "Repositories synced.")
+                            }
+                          >
+                            Sync
+                          </button>
+                          <button
+                            className={neutralButton}
+                            disabled={busyId === row.id}
+                            onClick={() =>
+                              void runAction(row.id, () => github.suspend(row.id), "Installation suspended.")
+                            }
+                          >
+                            Suspend
+                          </button>
+                        </>
+                      )}
+                      {canManage && row.status === "SUSPENDED" && (
+                        <button
+                          className={neutralButton}
+                          disabled={busyId === row.id}
+                          onClick={() =>
+                            void runAction(row.id, () => github.resume(row.id), "Installation resumed.")
+                          }
+                        >
+                          Resume
+                        </button>
+                      )}
+                      {canManage && row.status !== "REVOKED" && (
+                        <button
+                          className={neutralButton}
+                          disabled={busyId === row.id}
+                          onClick={() => setConfirmDisconnect(row)}
+                        >
+                          Disconnect
+                        </button>
+                      )}
+                    </div>
+                  ),
+                },
+              ]}
+            />
+          </Panel>
+
+          {repoView && (
+            <Panel
+              title={`Repositories — ${repoView.installation.account_login}`}
+              description="Discovered allowlist enforced by the gateway adapter"
+              action={
+                <button className={neutralButton} onClick={() => setRepoView(null)}>
+                  Close
+                </button>
+              }
+            >
+              <DataTable
+                rows={repoView.repositories}
+                rowKey={(row) => row.id}
+                emptyTitle="No repositories discovered"
+                emptyDescription="Sync the installation to refresh the discovered repository allowlist."
+                columns={[
+                  { key: "name", label: "Repository", render: (row) => row.full_name },
+                  {
+                    key: "visibility",
+                    label: "Visibility",
+                    render: (row) => (row.private ? "Private" : "Public"),
+                  },
+                  { key: "branch", label: "Default branch", render: (row) => row.default_branch || "—" },
+                  {
+                    key: "active",
+                    label: "Allowlisted",
+                    render: (row) => <StatusPill value={row.is_active ? "ACTIVE" : "SUSPENDED"} />,
+                  },
+                ]}
+              />
+            </Panel>
+          )}
+        </div>
+      )}
+      {confirmDisconnect && (
+        <ConfirmDialog
+          title="Disconnect GitHub installation"
+          description={`Revoking ${confirmDisconnect.account_login} purges its cached token and deactivates its repositories. Agents will no longer be able to operate on them.`}
+          confirmLabel="Disconnect"
+          danger
+          busy={busyId === confirmDisconnect.id}
+          onCancel={() => setConfirmDisconnect(null)}
+          onConfirm={() => {
+            const target = confirmDisconnect;
+            setConfirmDisconnect(null);
+            void runAction(target.id, () => github.disconnect(target.id), "Installation disconnected.");
+          }}
+        />
+      )}
+      {!canRead && !loading && (
+        <p className="mt-4 text-[11px] text-slate-400">
+          You have read-only access to integration status. Managing installations requires the
+          integrations:manage permission.
+        </p>
+      )}
+    </>
   );
 }

@@ -60,6 +60,22 @@ def needs_rehash(hashed_password: str) -> bool:
     return _hasher.check_needs_rehash(hashed_password)
 
 
+_dummy_password_hash: str | None = None
+
+
+def dummy_password_hash() -> str:
+    """Return a valid Argon2 hash for constant-work failed logins.
+
+    Used when an account does not exist (or is locked) so those requests still
+    perform one password verification and take comparable time to a wrong
+    password on a real account, preventing user enumeration via timing.
+    """
+    global _dummy_password_hash
+    if _dummy_password_hash is None:
+        _dummy_password_hash = _hasher.hash("dummy_password_that_is_never_valid")
+    return _dummy_password_hash
+
+
 # ---------------------------------------------------------------
 # API Key generation and hashing
 # ---------------------------------------------------------------

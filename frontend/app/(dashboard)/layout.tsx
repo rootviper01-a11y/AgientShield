@@ -22,7 +22,7 @@ async function getSessionUser() {
 
   try {
     const res = await fetch(
-      `${process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"}/auth/me`,
+      `${process.env.INTERNAL_API_URL ?? process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"}/auth/me`,
       {
         headers: {
           Cookie: `agentshield_session=${sessionCookie.value}`,

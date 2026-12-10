@@ -77,6 +77,7 @@ async def _create_fixture(
     with_policy_versions: bool = True,
     adapter: str | None = ADAPTER_NAME,
     owner_id: uuid.UUID | None = None,
+    organization_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
     """Create an isolated agent/tool/policy set in the disposable test DB."""
     suffix = uuid.uuid4().hex
@@ -100,6 +101,7 @@ async def _create_fixture(
             api_key_hash=key_hash,
             api_key_fingerprint=fingerprint_api_key(raw_key),
             is_active=agent_active,
+            organization_id=organization_id,
         )
         if agent_suspended:
             agent.is_suspended = True
@@ -110,6 +112,7 @@ async def _create_fixture(
             schema_json=tool_schema if tool_schema is not None else TEST_TOOL_SCHEMA,
             adapter=adapter,
             is_active=tool_active,
+            organization_id=organization_id,
         )
         pending.extend([agent, tool])
         session.add_all(pending)
@@ -125,6 +128,7 @@ async def _create_fixture(
                 conditions_json=policy_conditions,
                 agent_id=agent.id,
                 tool_id=tool.id,
+                organization_id=organization_id,
                 created_by_id=actor_id,
                 created_at=datetime.now(UTC) + timedelta(microseconds=index),
                 is_active=True,
@@ -148,6 +152,7 @@ async def _create_fixture(
             "raw_key": raw_key,
             "owner_id": str(actor_id),
             "source_ip": source_ip,
+            "organization_id": str(organization_id) if organization_id else None,
         }
 
 
@@ -624,6 +629,7 @@ async def _mcp_call(
     *,
     authenticated: bool = True,
     request_id: str | None = None,
+    headers_extra: dict[str, str] | None = None,
 ) -> tuple[Any, str]:
     request_id = request_id or f"mcp-{uuid.uuid4().hex[:16]}"
     headers: dict[str, str] = {
@@ -633,6 +639,8 @@ async def _mcp_call(
     if authenticated:
         headers["X-Agent-ID"] = fixture["agent_id"]
         headers["X-Agent-API-Key"] = fixture["raw_key"]
+    if headers_extra:
+        headers.update(headers_extra)
     payload = {
         "jsonrpc": "2.0",
         "id": request_id,
@@ -656,7 +664,9 @@ async def test_mcp_unauthenticated_call_does_not_execute(
     clear_calls()
 
     response, request_id = await _mcp_call(client, fixture, authenticated=False)
-    assert response.status_code == 200
+    # Authentication failures keep their HTTP meaning; the JSON-RPC error envelope is
+    # still returned so an MCP client can read the reason.
+    assert response.status_code == 401
     body = response.json()
     assert body["error"]["code"] == -32000
     assert calls() == []

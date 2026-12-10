@@ -11,6 +11,7 @@ import {
   ChevronDown,
   ClipboardList,
   Fingerprint,
+  Github,
   LayoutDashboard,
   LockKeyhole,
   LogOut,
@@ -73,6 +74,13 @@ const navigation = [
     icon: ClipboardList,
     group: "Monitor",
     permission: ["audit_log", "read"],
+  },
+  {
+    href: "/integrations",
+    label: "GitHub integration",
+    icon: Github,
+    group: "System",
+    permission: ["integrations", "read"],
   },
   { href: "/settings", label: "Settings", icon: Settings2, group: "System" },
 ] as const;

@@ -12,6 +12,7 @@ PERMISSIONS: dict[str, set[str]] = {
     "policies": {"read", "create", "update", "delete", "simulate"},
     "audit_log": {"read", "export"},
     "approvals": {"read", "approve", "reject"},
+    "organizations": {"read"},
 }
 
 

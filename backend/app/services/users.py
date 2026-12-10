@@ -9,17 +9,18 @@ from fastapi import Request
 from redis.asyncio import Redis
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.client_ip import client_ip
 from app.core.errors import AuthorizationError, ConflictError, NotFoundError
 from app.core.security import hash_password
 from app.models.user import User, UserRole
 from app.repositories.roles import get_role
 from app.repositories.security_events import append_security_event
-from app.repositories.users import get_user_by_email, get_user_by_id, list_users
+from app.repositories.users import get_scoped_user, get_user_by_email, list_scoped_users
 from app.schemas.users import UserCreate, UserUpdate
 
 
 def _source_ip(request: Request) -> str | None:
-    return request.client.host if request.client else None
+    return client_ip(request)
 
 
 async def _audit_privilege_denial(
@@ -49,6 +50,7 @@ async def create_user(
         pw_hash=await anyio.to_thread.run_sync(hash_password, body.password.get_secret_value()),
         is_active=True,
         organization_id=actor.organization_id,
+        created_by_id=actor.id,
         user_roles=[],
     )
     session.add(user)
@@ -66,9 +68,9 @@ async def create_user(
 
 
 async def list_user_page(
-    session: AsyncSession, page: int, page_size: int
+    session: AsyncSession, actor: User, page: int, page_size: int
 ) -> tuple[list[User], int]:
-    return await list_users(session, (page - 1) * page_size, page_size)
+    return await list_scoped_users(session, actor, (page - 1) * page_size, page_size)
 
 
 async def update_user(
@@ -79,7 +81,7 @@ async def update_user(
     body: UserUpdate,
     request: Request,
 ) -> User:
-    target = await get_user_by_id(session, target_id)
+    target = await get_scoped_user(session, actor, target_id)
     if target is None:
         raise NotFoundError()
     if target.id == actor.id and body.is_active is False:
@@ -124,7 +126,7 @@ async def assign_role(
     if actor.id == target_id:
         await _audit_privilege_denial(session, actor, request, "self_role_assignment", target_id)
         raise AuthorizationError()
-    target = await get_user_by_id(session, target_id)
+    target = await get_scoped_user(session, actor, target_id)
     role = await get_role(session, role_id)
     if target is None or role is None:
         raise NotFoundError()
@@ -163,7 +165,7 @@ async def remove_role(
     if actor.id == target_id:
         await _audit_privilege_denial(session, actor, request, "self_role_removal", target_id)
         raise AuthorizationError()
-    target = await get_user_by_id(session, target_id)
+    target = await get_scoped_user(session, actor, target_id)
     role = await get_role(session, role_id)
     if target is None or role is None:
         raise NotFoundError()
